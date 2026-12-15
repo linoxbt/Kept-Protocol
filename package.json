@@ -12,6 +12,7 @@
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
     "db:migrate": "tsx scripts/migrate.ts",
+    "dev:seed": "tsx scripts/dev-seed.ts",
     "worker": "tsx scripts/worker.ts",
     "grifter": "tsx scripts/grifter.ts",
     "anchor": "tsx scripts/anchor.ts",

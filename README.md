@@ -16,7 +16,7 @@ Built for SERV Hackathon Edition 02 (Open Track), and rebuilt on SERV Graph Shar
 |---|---|
 | **Extraction** (SERV Graph Sharding) | Paste a docs URL or text. Three SERV graphs locate the promises, extract structured fields and classify how each can be verified. Every number, date and address must appear in the quote or be declared as derived, or the draft goes to review. |
 | **Verification** (code) | Pure, versioned functions check each condition against finalized Base blocks: locks (`erc20_outflow_v1`), vesting schedules (`vesting_schedule_v1`) and burns (`burn_v1`). |
-| **Fineprint receipts** | Every check produces a receipt: RFC 8785 canonical JSON, SHA-256, hash-chained per commitment, EIP-191-signed, Merkle-anchored on Base through EAS. Anyone can verify it without trusting Kept. |
+| **Fineprint receipts** | Every check produces a receipt: RFC 8785 canonical JSON, SHA-256, hash-chained per commitment, EIP-191-signed, and batched into a Merkle root attested on Base through EAS (every 6 hours, or sooner at 500 pending receipts, once the anchoring operator holds gas). Anyone can verify the signature and hash chain without trusting Kept. |
 | **Precedent** | Sources are re-captured and diffed. Wording-only changes attach a snapshot; policy changes become a new version only after review. Old versions are frozen at the database level. The retroactive-revision flag shows when a revision excuses an earlier transfer. |
 | **Hindcast** | Replays every version over the same historical evidence and shows where the outcomes diverge, with a signed replay receipt. |
 | **Grifter** | A 23-case adversarial suite against Kept's own pipeline: injection, ambiguous quantifiers, contradictions, unit and date traps, wallet poisoning, satisfied-looking-but-not, evidence spoofing, finality and provider disagreement. |
@@ -66,7 +66,9 @@ Each step is its own **SERV Graph Sharding** graph, built in the OpenServ consol
 
 How a graph is called (`src/serv/graph.ts`): a normal `POST /v1/responses` with the graph's `gr_` id as the model and the graph's input in `instructions`, which is where a Graph Sharding graph reads it. The input is one JSON object keyed by part (`{"SOURCE": ...}` for locate, `{"EXCERPT": ..., "CONTEXT": ..., "PROJECT": {...}}` for extract, the JSON draft for classify); the graph was built from Kept's prompt, so the prompt is not resent. If a graph rejects the strict JSON format, the call is sent once more without it. **A graph is a better reader, never a judge**: its answer goes through exactly the same validation as before.
 
-**Fallback.** A step with no graph id, or whose graph run fails (a beta graph can return 502), calls SERV Reasoning directly for that one call, with the same models and features as before: `gpt-5.4-mini` with `serv_prompt_guard` to locate, `gpt-5.4-mini-serv-kronos` with **Kronos** and **Shadow Agent** to extract, and `gpt-6-luna-serv-multipath` with **Multipath** to classify. A failed graph run is charged as a retry and stored as *fell back*, so it never counts as a graph answer.
+**What guards which route.** On the graph route, Kept's own code guards apply in full: untrusted text is fenced, quotes must be exact substrings that don't overlap text addressed to an AI, and every number, date and address is grounded. SERV's own tools (the `serv_prompt_guard` prompt guard and Shadow Agent) are not sent to graphs, so they run **only on the direct fallback route**.
+
+**Fallback.** A step with no graph id calls SERV Reasoning directly. A step whose graph run fails (a beta graph can return 502) retries the graph once, then falls back to SERV Reasoning for that one call, with the direct-route models and features: `gpt-5.4-mini` with `serv_prompt_guard` to locate, `gpt-5.4-mini-serv-kronos` with **Kronos** and **Shadow Agent** to extract, and `gpt-6-luna-serv-multipath` with **Multipath** to classify. A failed graph run is charged as a retry and stored as *fell back*, so it never counts as a graph answer. `/api/v1/health` reports which steps are configured for a graph (`serv_graphs`) and the share of graph calls that fell back in the last 24 hours (`graph_fallback_rate`), so a wrong or deleted graph id shows up instead of falling back silently.
 
 The sentence the UI shows as *what exactly is checked* is written by code from the spec (`src/core/describe.ts`), never taken from the model: in live testing SERV's own summary inverted a lock's direction while its structured fields were right.
 
@@ -123,8 +125,11 @@ Requirements: Node 22.19+, Postgres 14+.
 npm ci
 cp .env.example .env.local          # fill in DATABASE_URL at least
 npm run db:migrate
+npm run dev:seed                    # optional: a labelled demo project on a fixture chain (local databases only)
 npm run dev                         # http://localhost:3000
 ```
+
+Every environment variable, and which service (web, worker or both) reads it, is listed in [`.env.example`](.env.example).
 
 Set `SERV_GRAPH_LOCATE_ID`, `SERV_GRAPH_EXTRACT_ID` and `SERV_GRAPH_CLASSIFY_ID` to the graphs' `gr_` ids to run extraction on Graph Sharding ([setup](graphs/README.md)). Without `SERV_API_KEY`, new extractions pause; monitoring, receipts, Precedent and Hindcast all work, and reviewers can write grounded manual drafts from the admin console.
 
@@ -132,12 +137,13 @@ Secrets bootstrap themselves: on first start with a database, Kept generates its
 
 | Script | Does |
 |---|---|
-| `npm test` | 106 unit and integration tests (83 unit, 23 integration). Integration tests need Postgres at `DATABASE_URL_TEST` and are skipped when none is reachable. `KEPT_E2E_URL=… npx vitest run tests/e2e` runs read-only HTTP checks against a deployment. |
+| `npm test` | 145 tests: 100 unit, 37 integration and 8 end-to-end HTTP checks. Integration tests need Postgres at `DATABASE_URL_TEST` (they drop and recreate it, so its name must contain `test` and its host must be local); without one they are skipped locally and **fail** in CI. The end-to-end checks run only with `KEPT_E2E_URL=…` (read-only against a deployment; writes need `KEPT_E2E_ADMIN_KEY`). |
+| `npm run dev:seed` | Fills a **local** dev database with a labelled demo project on the fixture chain and recorded SERV answers, so every page can be viewed without keys or gas. Refuses non-local databases. |
 | `npm run grifter` | Runs the adversarial suite offline. `-- --live` sends every source to SERV; `--save` stores the run. |
 | `npm run worker` | Long-running monitor: due checks, source watching, deadline alerts, webhooks, and automatic EAS anchoring once the operator key is funded. |
 | `npm run anchor` | Attests the pending Merkle root on Base through EAS by hand. `-- --register-schema` runs once. |
 | `npm run verify-receipt -- <file or URL>` | Independently verifies a receipt (see below). |
-| `npm run demo -- deploy \| seed \| breach \| rewrite` | The live-breach demo on Kept's own labelled token. |
+| `npm run demo -- deploy \| seed \| breach \| rewrite` | The live-breach demo on Kept's own labelled token (Base Sepolia unless `DEMO_CHAIN_ID=8453`). |
 
 ### Deploy
 
@@ -145,10 +151,20 @@ The reference deployment:
 
 - **Web and API:** Railway runs `next start` (no function time limits; long work runs as background jobs that the UI polls).
 - **SERV graphs:** set the three `SERV_GRAPH_*_ID` variables on both the web and the worker service.
-- **Worker:** Railway runs `Dockerfile.worker`, which migrates the database and then ticks every 60 s. Any HTTP cron can also call `GET /api/cron/tick` with `Authorization: Bearer $CRON_SECRET`; deliveries and anchoring are locked, so two schedulers never double-send.
-- **Database:** Railway Postgres on the private network only (no public TCP proxy).
-- **Public domain:** Netlify proxies `/*` to the Railway web service (`netlify.toml`). At deploy time, `KEPT_EDGE_TOKEN=… node scripts/netlify-edge-config.mjs > netlify.toml` adds the `x-kept-edge` header that lets the app trust Netlify's client-IP header for rate limits; only the token's SHA-256 is in the repository.
-- **Anchoring:** `/api/v1/health` shows the operator address. Send it a little ETH on Base and the worker anchors pending receipts every 6 hours (`ANCHOR_INTERVAL_S`).
+- **Worker:** Railway runs `Dockerfile.worker`, which migrates the database and then ticks every 60 s (`KEPT_TICK_SECONDS`), recording a heartbeat after each tick; `/api/v1/health` shows the last tick and flags it as stale. Any HTTP cron can also call `GET /api/cron/tick` with `Authorization: Bearer $CRON_SECRET`; deliveries and anchoring are locked, so two schedulers never double-send.
+- **Database:** Railway Postgres on the private network only (no public TCP proxy). Each applied migration's SHA-256 is recorded; if a shipped migration file changes, boot logs a warning.
+- **Public domain:** Netlify proxies `/*` to the Railway web service (`netlify.toml`), adding an `x-kept-edge` header with a secret token so the app can trust Netlify's client-IP header for rate limits. See *Edge token* below.
+- **Anchoring:** `/api/v1/health` shows the operator address and whether it is funded. Once it holds a little ETH on Base, the worker anchors pending receipts in one batch every 6 hours (`ANCHOR_INTERVAL_S`), or sooner once 500 are pending. **The live deployment's operator is not funded yet**, so its receipts are signed and hash-chained but not yet anchored; funding it is an owner step.
+- **Live demo:** the worker can run the live-breach demo by itself, but it deploys a token and sends transactions with the operator key, so it is **off unless `KEPT_DEMO_AUTO=1`**, and it defaults to Base Sepolia (`DEMO_CHAIN_ID`). It shares the anchoring lock, so the two never race for the operator key's nonce. The other background jobs (`KEPT_CURATED_AUTO`, `KEPT_SHOWCASE_AUTO`, `KEPT_REPLAY_AUTO`) only write to the database and read the chain; set any of them to `0` to stop it.
+
+### Edge token (owner steps)
+
+Rate limits are keyed on the client IP that Netlify reports. The app trusts that header only when the request also carries the secret edge token, so callers who reach the Railway origin directly cannot pick their own IP.
+
+1. Generate a token once (e.g. `openssl rand -hex 32`) and keep it out of the repository.
+2. Netlify (build environment): set `KEPT_EDGE_TOKEN` to the token, and generate the deploy config with `node scripts/netlify-edge-config.mjs --out netlify.toml`. Don't redirect its output onto `netlify.toml` with `>`: the shell empties the file before the script reads it.
+3. Railway web service: set `KEPT_EDGE_TOKEN_SHA256` to the token's SHA-256 (the script prints it) and `KEPT_EDGE_STRICT=1`.
+4. Check `/api/v1/health`: `client_ip_source` should read `edge`.
 
 ### The live demo (never against a real team)
 
@@ -187,7 +203,9 @@ OpenAPI 3.1 at `/api/v1/openapi.json`; human docs at `/docs`. Commitment, projec
 - x402 payments settle in USDC on Base mainnet through PayAI's public facilitator; the facilitator is a third party that relays each signed payment onchain. Without configuration the code defaults to Base Sepolia (x402.org) for testing.
 - Base only in this release; methods read ERC-20 `Transfer` logs. Treasury, governance and fee-distribution promises are recognised and classified in drafts, but they have no verification method in this release, so they cannot be confirmed as monitored commitments.
 - History: free public endpoints serve recent blocks only. When the primary refuses a historical request, Kept retries it on an archive-capable fallback (`BASE_RPC_URL_ARCHIVE`, default Tenderly's public Base gateway, 1,000 blocks per log query), so old windows are checked, about 150,000 blocks per check. A paid archive RPC as `BASE_RPC_URL` makes backfill much faster.
-- A database is not immutable, and Kept never claims it is. Integrity comes from the hash chain, the signatures and the onchain anchors, which third parties can check.
+- A database is not immutable, and Kept never claims it is. Integrity comes from the hash chain, the signatures and the onchain anchors, which third parties can check. Anchors exist only once the operator is funded (see *Deploy*).
+- On the graph route, SERV's prompt guard and Shadow Agent do not run (see *What guards which route*); Kept's own fences and grounding do.
+- `docs/kept-film.mp4` and `docs/kept-trailer.mp4` (about 48 MB together) are committed because the submission links them.
 - Prices on the landing page are hypotheses to test with the first launchpad pilot, not market data.
 
 Not investment advice. MIT licensed.
