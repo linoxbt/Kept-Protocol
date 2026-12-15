@@ -33,6 +33,7 @@ import { ensureReplays } from "@/services/showcase";
 import { privateKeyToAccount } from "viem/accounts";
 import { claimDue } from "@/services/monitor";
 import { migrate } from "../../scripts/migrate";
+import { databaseReachable, recreateDatabase, TEST_DB_URL } from "./testdb";
 import { runMethod } from "@/core/methods";
 import type { CommitmentSpec, Evidence } from "@/core/types";
 import { createSession, revokeSessions, validSession, verifyCredential } from "@/lib/auth";
@@ -43,7 +44,7 @@ import { confirmViolation, earlierVersionViolation, evaluate } from "@/services/
 import { loadCommitment } from "@/services/commitments";
 import { bootstrapSecrets, resetBootstrapForTests, sealValue } from "@/lib/secrets";
 
-const URL = process.env.DATABASE_URL_TEST ?? "postgres://kept@127.0.0.1:5433/kept_test";
+const URL = TEST_DB_URL;
 const TOKEN = "0x1111111111111111111111111111111111111111" as const;
 const TEAM = "0x2222222222222222222222222222222222222222" as const;
 const BUYER = "0x4444444444444444444444444444444444444444" as const;
@@ -123,28 +124,12 @@ function extractFor(page: string, months: number) {
 
 let sql: postgres.Sql;
 
-/** Skip (do not fail) when no test database is reachable, e.g. on a laptop without Postgres. */
-async function reachable(): Promise<boolean> {
-  const probe = postgres(URL.replace(/\/[^/]+$/, "/postgres"), { max: 1, connect_timeout: 3, onnotice: () => {} });
-  try {
-    await probe`select 1`;
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await probe.end({ timeout: 1 }).catch(() => {});
-  }
-}
-const DB_UP = await reachable();
-if (!DB_UP) console.warn(`[lifecycle] skipped: no Postgres at ${URL.replace(/:[^:@/]*@/, ":***@")}`);
+/** Skips locally when no test database is reachable; fails under CI=true (see ./testdb). */
+const DB_UP = await databaseReachable(URL, "lifecycle");
 
 beforeAll(async () => {
   if (!DB_UP) return;
-  const admin = postgres(URL.replace(/\/[^/]+$/, "/postgres"), { max: 1, onnotice: () => {} });
-  const dbName = URL.split("/").pop()!;
-  await admin.unsafe(`drop database if exists ${dbName} with (force)`);
-  await admin.unsafe(`create database ${dbName}`);
-  await admin.end();
+  await recreateDatabase(URL);
   await migrate(URL, () => {});
   process.env.DATABASE_URL = URL;
   resetEnvCache();
