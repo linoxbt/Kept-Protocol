@@ -162,7 +162,7 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
         <Corners />
         <p className="text-sm">
           <span className="mono text-xs px-2 py-0.5 border border-disputed/60 text-disputed mr-2">UNCONFIRMED PREVIEW</span>
-          SERV Reasoning read this page and Kept&apos;s code checked every quote, number, date and address against it. No person has reviewed it,
+          SERV Graph Sharding read this page and Kept&apos;s code checked every quote, number, date and address against it. No person has reviewed it,
           it is not monitored, and nothing here is a verdict about the project.
         </p>
       </div>
@@ -172,9 +172,9 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
           <p className="subtitle mb-2">Reading the page…</p>
           <p className="text-sm text-muted mb-6">This usually takes 1 to 8 minutes. The page updates on its own.</p>
           <ol className="grid sm:grid-cols-3 gap-4 text-sm">
-            <li className="border border-line p-4"><p className="label mb-1">1 · Locate</p>SERV finds every promise and quotes it word for word.</li>
-            <li className="border border-line p-4"><p className="label mb-1">2 · Extract</p>Kronos and Shadow Agent turn each quote into fields.</li>
-            <li className="border border-line p-4"><p className="label mb-1">3 · Classify</p>Multipath decides, twice, how each one could be checked.</li>
+            <li className="border border-line p-4"><p className="label mb-1">1 · Locate</p>The locate graph finds every promise and quotes it word for word.</li>
+            <li className="border border-line p-4"><p className="label mb-1">2 · Extract</p>The extract graph turns each quote into fields: code nodes pull numbers, decisions pick, one agent writes.</li>
+            <li className="border border-line p-4"><p className="label mb-1">3 · Classify</p>The classify graph decides, twice, how each one could be checked.</li>
           </ol>
         </section>
       ) : ex.status === "failed" ? (
@@ -252,7 +252,7 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
       <section className="mb-10">
         <h2 className="label border-t border-line pt-4 mb-4">How this preview was made</h2>
         <ol className="grid md:grid-cols-3 gap-4 text-sm">
-          <li className="border border-line p-4"><p className="label mb-1">Read</p>SERV Reasoning locates each promise, extracts its fields with Kronos and Shadow Agent, and classifies it twice with Multipath.</li>
+          <li className="border border-line p-4"><p className="label mb-1">Read</p>Three SERV Graph Sharding graphs locate each promise, extract its fields and classify it twice. If a graph run fails, that step falls back to SERV Reasoning.</li>
           <li className="border border-line p-4"><p className="label mb-1">Checked by code</p>Every quote must appear on the page word for word; every number, date and address must be in the text. Anything else is flagged.</li>
           <li className="border border-line p-4"><p className="label mb-1">Onchain, on request</p>A chain check reads finalized Base blocks. In a preview no wallet is confirmed as the project&apos;s, so the worst it can show is At risk.</li>
         </ol>

@@ -139,7 +139,7 @@ const STEPS = [
   {
     n: "01",
     t: "Read",
-    d: "SERV Reasoning locates promises and extracts fields. Every number, date and address must appear in the quote, or the draft goes to a reviewer.",
+    d: "Three SERV Graph Sharding graphs locate promises, extract fields and classify them. Every number, date and address must appear in the quote, or the draft goes to a reviewer.",
     k: "Prompt guard · Kronos · Shadow Agent · Multipath",
   },
   {

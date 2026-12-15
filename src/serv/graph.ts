@@ -42,12 +42,21 @@ export function graphIdsFromEnv(source: Record<string, string | undefined> = pro
  * `input`. With `strictFormat` the JSON schema rides in `text.format`; without it (for a graph
  * that rejects text.format) the schema is restated at the end of the instructions instead.
  */
+/**
+ * Kept fences untrusted text as <<<NAME ... NAME>>> for the direct route. Graph prompts describe
+ * their input in plain words, so graph calls get the same parts as [NAME] ... [/NAME] blocks,
+ * which a graph's script nodes can split on. Fence-collision handling is already done by fence().
+ */
+export function graphInput(user: string): string {
+  return user.replace(/<<<([A-Z]+)\n([\s\S]*?)\n\1>>>/g, (_m, name: string, body: string) => `[${name}]\n${body}\n[/${name}]`);
+}
+
 export function graphRequestBody(graphId: string, req: ServRequest, strictFormat = true): object {
   const schemaNote = `\n\nReturn only one JSON object that matches this JSON Schema, with no prose and no code fence:\n${JSON.stringify(req.jsonSchema.schema)}`;
   return {
     model: graphId,
     instructions: strictFormat ? req.prompt.text : req.prompt.text + schemaNote,
-    input: req.user,
+    input: graphInput(req.user),
     max_output_tokens: req.maxTokens,
     stream: false,
     ...(strictFormat

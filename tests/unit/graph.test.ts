@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { FixtureServClient, ServError, type ServRequest } from "@/serv/client";
-import { GraphRoutingClient, graphIdsFromEnv, graphRequestBody, parseGraphResponse, unfence } from "@/serv/graph";
+import { GraphRoutingClient, graphIdsFromEnv, graphInput, graphRequestBody, parseGraphResponse, unfence } from "@/serv/graph";
 import { LOCATE_PROMPT } from "@/serv/prompts";
 import { LOCATE_JSON_SCHEMA } from "@/serv/schemas";
 import { modelIdFor } from "@/services/serv";
@@ -40,11 +40,15 @@ describe("SERV Graph Sharding route", () => {
     const body = graphRequestBody("gr_abc", req) as Record<string, unknown>;
     expect(body.model).toBe("gr_abc");
     expect(body.instructions).toBe(LOCATE_PROMPT.text);
-    expect(body.input).toBe(req.user);
+    expect(body.input).toBe("[SOURCE]\nTeam tokens are locked for 12 months.\n[/SOURCE]");
     expect(body).toHaveProperty("text.format.type", "json_schema");
     const loose = graphRequestBody("gr_abc", req, false) as Record<string, unknown>;
     expect(loose).not.toHaveProperty("text");
     expect(String(loose.instructions)).toContain("JSON Schema");
+  });
+
+  it("turns each fenced part into a [NAME] block for graphs", () => {
+    expect(graphInput("<<<EXCERPT\nLocked 12 months.\nEXCERPT>>>\n<<<CONTEXT\nTeam tokens.\nCONTEXT>>>")).toBe("[EXCERPT]\nLocked 12 months.\n[/EXCERPT]\n[CONTEXT]\nTeam tokens.\n[/CONTEXT]");
   });
 
   it("parses output items, strips a code fence and maps truncation to finish_reason length", () => {
