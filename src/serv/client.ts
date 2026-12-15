@@ -33,6 +33,12 @@ export interface ServResponse {
   latencyMs: number;
   /** Number of transport retries before this response. */
   retries: number;
+  /** "graph" when a SERV Graph Sharding graph answered; "direct" for a plain SERV Reasoning call. */
+  route?: "graph" | "direct";
+  /** The graph configured for this call site, also set when its run failed and the call fell back. */
+  graphId?: string;
+  /** Why the graph run failed, when the call fell back to the direct route. */
+  graphError?: string;
 }
 
 export interface ServClient {
