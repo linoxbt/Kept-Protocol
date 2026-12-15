@@ -1,3 +1,4 @@
+import { explorerTx } from "@/chain/explorer";
 import { connection } from "next/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -117,7 +118,14 @@ async function Receipt({ params }: { params: Promise<{ id: string }> }) {
           <p className="flex flex-wrap gap-2 items-center"><span className="label w-28">sha256</span><Hash value={r.sha256} head={16} /></p>
           <p className="flex flex-wrap gap-2 items-center"><span className="label w-28">previous</span>{b.prev_sha256 ? <Hash value={b.prev_sha256} head={16} /> : <span className="mono text-xs text-muted">first receipt of this commitment</span>}</p>
           <p className="flex flex-wrap gap-2 items-center"><span className="label w-28">signer</span><Addr address={b.signer} full /></p>
-          <p className="flex flex-wrap gap-2 items-center"><span className="label w-28">anchor</span>{anchor ? <span className="mono text-xs">root {anchor.anchor.merkle_root.slice(0, 16)}… · leaf {anchor.leaf_index} · <a className="link" href={`https://basescan.org/tx/${anchor.anchor.tx_hash}`} target="_blank" rel="noreferrer">EAS attestation</a></span> : <span className="mono text-xs text-muted">anchoring pending (not an error): included in the next daily root</span>}</p>
+          <p className="flex flex-wrap gap-2 items-center"><span className="label w-28">anchor</span>{anchor ? (
+              <span className="mono text-xs">root {anchor.anchor.merkle_root.slice(0, 16)}… · leaf {anchor.leaf_index} · <a className="link" href={explorerTx(anchor.anchor.chain_id, anchor.anchor.tx_hash)} target="_blank" rel="noreferrer">EAS attestation</a></span>
+            ) : (
+              <span className="text-xs">
+                <span className="mono border border-atrisk/60 text-atrisk px-1.5 py-0.5 mr-2">NOT YET ANCHORED</span>
+                <span className="text-muted">This receipt is signed and hash-chained (verify both below), but its Merkle root has not been attested on Base yet. It is included in the next anchor run.</span>
+              </span>
+            )}</p>
           <VerifyInBrowser canonical={canonical} sha256={r.sha256} signature={r.signature} />
         </div>
       </Section>

@@ -1,3 +1,4 @@
+import { explorerTx } from "@/chain/explorer";
 import { cacheLife } from "next/cache";
 import { connection } from "next/server";
 import Link from "next/link";
@@ -73,7 +74,7 @@ async function Commitment({ params }: { params: Promise<{ id: string }> }) {
     t: Math.floor(new Date(e.block_time).getTime() / 1000),
     kind: e.kind as "violating" | "counted",
     label: `${formatUnits(BigInt(e.amount), s.token.decimals)} ${sym} · ${e.from_addr} → ${e.to_addr} · ${e.tx_hash}`,
-    href: `https://basescan.org/tx/${e.tx_hash}`,
+    href: explorerTx(s.chain_id, e.tx_hash),
   }));
   return (
     <div>

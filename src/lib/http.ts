@@ -44,6 +44,12 @@ export async function json(data: unknown, init: { status?: number; sign?: boolea
 
 /** Largest JSON body any endpoint accepts. Pasted try-it text is capped well below this by its schema. */
 export const MAX_JSON_BYTES = 256 * 1024;
+/**
+ * Body cap for the admin source route: its text field allows SOURCE_TEXT_MAX_CHARS characters, which
+ * is up to 4 bytes each in UTF-8 plus JSON escaping, so the generic 256 KB cap would refuse valid input.
+ */
+export const SOURCE_TEXT_MAX_CHARS = 200_000;
+export const MAX_SOURCE_JSON_BYTES = SOURCE_TEXT_MAX_CHARS * 4 + 64 * 1024;
 /** Largest form body (admin sign-in and setup). */
 export const MAX_FORM_BYTES = 16 * 1024;
 
@@ -153,14 +159,14 @@ export function assertSameSite(req: Request): void {
  * "JSON" with the cookie in some navigations, and a JSON content type forces a CORS preflight.
  * Bearer and anonymous callers (agents, x402, scripts) are unaffected.
  */
-export async function parseBody<T extends z.ZodType>(req: Request, schema: T): Promise<z.infer<T>> {
+export async function parseBody<T extends z.ZodType>(req: Request, schema: T, opts: { maxBytes?: number } = {}): Promise<z.infer<T>> {
   if (cookieAuthed(req)) {
     const type = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     if (type !== "application/json") throw new Problem(415, "Unsupported media type", "send the body as application/json");
     assertSameSite(req);
   }
   let raw: unknown;
-  const text = await readCapped(req, MAX_JSON_BYTES);
+  const text = await readCapped(req, opts.maxBytes ?? MAX_JSON_BYTES);
   try {
     raw = JSON.parse(text);
   } catch {

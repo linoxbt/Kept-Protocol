@@ -1,6 +1,7 @@
 import { connection } from "next/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { explorerTx } from "@/chain/explorer";
 import { db } from "@/db/client";
 import { Suspense } from "react";
 import { HindcastLanes } from "@/components/lanes";
@@ -23,7 +24,11 @@ export default function HindcastPage({ params }: { params: Promise<{ id: string 
 async function Hindcast({ params }: { params: Promise<{ id: string }> }) {
   await connection();
   const { id } = await params;
-  const [[exists], run, admin] = await Promise.all([db()<{ id: string }[]>`select id from commitments where id = ${id}`, latestHindcast(id), isAdminSession()]);
+  const [[exists], run, admin] = await Promise.all([
+    db()<{ id: string; chain_id: number }[]>`select c.id, p.chain_id from commitments c join projects p on p.id = c.project_id where c.id = ${id}`,
+    latestHindcast(id),
+    isAdminSession(),
+  ]);
   if (!exists) notFound();
   return (
     <div>
@@ -52,7 +57,7 @@ async function Hindcast({ params }: { params: Promise<{ id: string }> }) {
                       <div className="flex items-center gap-2">
                         <span className="mono text-xs text-muted w-24">{fmtDate(c.t)}</span>
                         <StatusChip status={c.to} />
-                        {c.txHash ? <a className="link mono text-xs" href={`https://basescan.org/tx/${c.txHash}`} target="_blank" rel="noreferrer">trigger tx</a> : null}
+                        {c.txHash ? <a className="link mono text-xs" href={explorerTx(exists.chain_id, c.txHash)} target="_blank" rel="noreferrer">trigger tx</a> : null}
                       </div>
                       <p className="text-xs text-muted mt-1">{prettyReason(c.reason)}</p>
                     </li>

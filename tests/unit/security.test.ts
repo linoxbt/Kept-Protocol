@@ -243,3 +243,15 @@ describe("smaller hardening (audit S7)", () => {
     }
   });
 });
+
+describe("source text cap (audit B18)", () => {
+  it("accepts a full-length source text body that the generic JSON cap would refuse", async () => {
+    const { parseBody, MAX_JSON_BYTES, MAX_SOURCE_JSON_BYTES, SOURCE_TEXT_MAX_CHARS } = await import("@/lib/http");
+    const { z } = await import("zod");
+    const body = JSON.stringify({ text: "€".repeat(SOURCE_TEXT_MAX_CHARS) });
+    expect(Buffer.byteLength(body)).toBeGreaterThan(MAX_JSON_BYTES);
+    const mk = () => new Request("https://k/x", { method: "POST", headers: { "content-type": "application/json" }, body });
+    await expect(parseBody(mk(), z.object({ text: z.string() }))).rejects.toMatchObject({ status: 413 });
+    expect((await parseBody(mk(), z.object({ text: z.string().max(SOURCE_TEXT_MAX_CHARS) }), { maxBytes: MAX_SOURCE_JSON_BYTES })).text).toHaveLength(SOURCE_TEXT_MAX_CHARS);
+  });
+});
