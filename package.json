@@ -20,10 +20,10 @@
   },
   "dependencies": {
     "@fontsource/instrument-serif": "^5.3.0",
-    "@x402/core": "^2.30.0",
-    "@x402/evm": "^2.30.0",
-    "@x402/next": "^2.30.0",
-    "@x402/paywall": "^2.30.0",
+    "@x402/core": "^2.34.0",
+    "@x402/evm": "^2.34.0",
+    "@x402/next": "^2.34.0",
+    "@x402/paywall": "^2.34.0",
     "canonicalize": "^5.1.0",
     "diff": "^9.0.0",
     "geist": "^1.9.2",
@@ -32,7 +32,7 @@
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "undici": "^8.12.4",
-    "viem": "^2.57.19",
+    "viem": "^2.58.13",
     "zod": "^4.6.7"
   },
   "devDependencies": {
