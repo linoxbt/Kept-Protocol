@@ -19,6 +19,9 @@ import { assertBudget, budgetedDeps, servClient } from "./serv";
 import { withHeartbeat } from "./jobs";
 import { Conflict, Invalid, NotFound } from "./sources";
 
+/** Previews of public URLs are listed on Explore for this long; pasted-text previews last 24 hours. */
+export const PUBLIC_PREVIEW_DAYS = 30;
+
 export interface ExtractionRow {
   id: string;
   project_id: string | null;
@@ -64,7 +67,7 @@ export async function runAndStoreExtraction(
   await sql`insert into extractions (id, project_id, source_id, snapshot_id, preview_text, preview_url, content_sha256, preview, status, requester_hash, target_commitment_id, expires_at)
             values (${id}, ${input.project?.id ?? null}, ${input.sourceId}, ${input.snapshot?.id ?? null}, ${input.preview?.text ?? null}, ${input.preview?.url ?? null},
                     ${input.preview?.sha256 ?? input.snapshot!.content_sha256}, ${!!input.preview}, 'running', ${input.preview?.requesterHash ?? null},
-                    ${input.targetCommitmentId ?? null}, ${input.preview ? new Date(Date.now() + 24 * 3600_000) : null})`;
+                    ${input.targetCommitmentId ?? null}, ${input.preview ? new Date(Date.now() + (input.preview.url ? PUBLIC_PREVIEW_DAYS * 86_400_000 : 24 * 3600_000)) : null})`;
   const work = async (): Promise<ExtractionRow> => {
     try {
       const result = await withHeartbeat("extractions", id, sql, () => runExtraction(text, projectContext(input.project), { serv: client, ...budgetedDeps(id, sql) }));
@@ -196,14 +199,16 @@ export interface PreparedSpec {
 }
 
 /** Turns a draft (plus grounded reviewer edits) into a spec. Shared by confirm and try-it previews. */
-export async function prepareSpec(req: ConfirmRequest, sql: Sql = db(), opts: { previewAttribution?: boolean } = {}): Promise<PreparedSpec> {
+export async function prepareSpec(req: ConfirmRequest, sql: Sql = db(), opts: { previewAttribution?: boolean; visitorSupplied?: boolean } = {}): Promise<PreparedSpec> {
   const extraction = await getExtraction(req.extractionId, sql);
   if (!extraction || extraction.status !== "done" || !extraction.result) throw new NotFound("extraction not found or not finished");
   const draft = extraction.result.drafts[req.draftIndex];
   if (!draft?.fields) throw new Invalid("that draft has no structured fields to confirm");
   const merged = ExtractOut.safeParse({ ...draft.fields, ...(req.edits ?? {}) });
   if (!merged.success) throw new Invalid(merged.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
-  if (req.edits && Object.keys(req.edits).length) {
+  // A preview visitor may fill gaps the page leaves (labelled visitor-supplied, never confirmed, and a
+  // preview can never show Breached); reviewer edits must still match the source text.
+  if (req.edits && Object.keys(req.edits).length && !opts.visitorSupplied) {
     const before = new Set(checkGrounding(draft.fields, draft.quote, draft.context, { derivedBy: "reviewer" }).flags.filter((f) => f.startsWith("UNGROUNDED")));
     const after = checkGrounding(merged.data, draft.quote, draft.context, { derivedBy: "reviewer" }).flags.filter((f) => f.startsWith("UNGROUNDED") && !before.has(f));
     if (after.length) throw new Conflict(`edits must match the source text (${after.join(", ")}); publish a new source or declare the value as derived`);
