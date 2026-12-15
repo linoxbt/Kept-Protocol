@@ -159,3 +159,27 @@ export async function testWebhook(id: string, sql: Sql = db()): Promise<{ ok: bo
     return { ok: false, status: null, error: e instanceof Error ? e.message : String(e) };
   }
 }
+
+/**
+ * Retention for the event tables, which otherwise grow forever. Deletes, in batches:
+ *   - webhook_deliveries that are settled (delivered or failed) for events older than `days`;
+ *   - outbox events delivered (fanned out) more than `days` ago that no delivery row still needs.
+ * Pending deliveries and undelivered events are never touched. Safe to run on every tick; each call
+ * deletes at most `batch` rows per table. Note: a deleted event's dedupe key can be enqueued again.
+ */
+export async function pruneDeliveredEvents(sql: Sql = db(), opts: { days?: number; batch?: number } = {}): Promise<{ deliveries: number; outbox: number }> {
+  const days = opts.days && opts.days > 0 ? opts.days : 30;
+  const batch = opts.batch && opts.batch > 0 ? opts.batch : 5_000;
+  const d = await sql`
+    delete from webhook_deliveries where (webhook_id, outbox_id) in (
+      select d.webhook_id, d.outbox_id from webhook_deliveries d join outbox o on o.id = d.outbox_id
+      where d.status in ('delivered', 'failed') and o.created_at < now() - make_interval(days => ${days})
+      limit ${batch})`;
+  const o = await sql`
+    delete from outbox where id in (
+      select o.id from outbox o
+      where o.delivered_at is not null and o.delivered_at < now() - make_interval(days => ${days})
+        and not exists (select 1 from webhook_deliveries d where d.outbox_id = o.id)
+      limit ${batch})`;
+  return { deliveries: d.count, outbox: o.count };
+}

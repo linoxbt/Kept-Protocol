@@ -11,6 +11,7 @@ import { db, type Sql } from "@/db/client";
 import { env } from "@/lib/env";
 import { newId } from "@/lib/ids";
 import { merkleProof, merkleRoot } from "@/receipts/merkle";
+import { positiveIntEnv } from "./evidence";
 
 export const EAS_ADDRESS = "0x4200000000000000000000000000000000000021" as const;
 export const SCHEMA_REGISTRY_ADDRESS = "0x4200000000000000000000000000000000000020" as const;
@@ -211,10 +212,26 @@ export class AnchorBusy extends Error {
 }
 
 const MIN_ANCHOR_BALANCE_WEI = 5_000_000_000_000n; // 0.000005 ETH: several Base attestations
-const ANCHOR_LOCK = 7_310_001; // pg advisory lock id: one anchoring run at a time across processes
+/**
+ * pg advisory lock id held by every process that sends transactions from the operator key
+ * (ANCHOR_PRIVATE_KEY): anchoring here, and the demo's onchain steps should take the same one, so
+ * two senders never race for the key's nonce. Use with withSessionLock.
+ */
+export const OPERATOR_KEY_LOCK = 7_310_001;
+const ANCHOR_LOCK = OPERATOR_KEY_LOCK;
+
+/** Default gap between anchors when fewer than ANCHOR_BATCH_RECEIPTS receipts wait (6 hours). */
+export const DEFAULT_ANCHOR_INTERVAL_S = 6 * 3600;
+/** Anchor at once when this many receipts wait, whatever the interval. */
+const ANCHOR_BATCH_RECEIPTS = 500;
 
 export function anchorChainId(): number {
-  return Number(process.env.ANCHOR_CHAIN_ID ?? 8453);
+  return positiveIntEnv("ANCHOR_CHAIN_ID", 8453);
+}
+
+/** ANCHOR_INTERVAL_S in milliseconds. Unset, empty, non-numeric or 0 means the default: never "every tick". */
+export function anchorIntervalMs(): number {
+  return positiveIntEnv("ANCHOR_INTERVAL_S", DEFAULT_ANCHOR_INTERVAL_S) * 1000;
 }
 
 export function operatorAddress(): Hex | null {
@@ -261,7 +278,8 @@ export async function anchorStatus(sql: Sql = db()): Promise<AnchorStatus> {
 
 /**
  * Called from every monitor tick. Anchors pending receipts when the operator key is funded and
- * either ANCHOR_INTERVAL_S (default 6 h) has passed since the last anchor or 500 receipts wait.
+ * either ANCHOR_INTERVAL_S (default 6 hours) has passed since the last anchor or 500 receipts wait.
+ * Nothing is anchored while the operator is unfunded: receipts then stay "not yet anchored".
  * Registers the EAS schema on first use. Never throws: anchoring must not stop monitoring.
  */
 export async function autoAnchor(sql: Sql = db()): Promise<{ anchored: number; skipped?: string; tx?: string }> {
@@ -271,8 +289,8 @@ export async function autoAnchor(sql: Sql = db()): Promise<{ anchored: number; s
     const st = await anchorStatus(sql);
     if (!st.pending_receipts) return { anchored: 0, skipped: "nothing pending" };
     if (!st.funded) return { anchored: 0, skipped: `operator ${st.operator} is not funded on chain ${st.chain_id}` };
-    const interval = Number(process.env.ANCHOR_INTERVAL_S ?? 6 * 3600) * 1000;
-    const due = !st.last_anchor || Date.now() - Date.parse(st.last_anchor.anchored_at) >= interval || st.pending_receipts >= 500;
+    const interval = anchorIntervalMs();
+    const due = !st.last_anchor || Date.now() - Date.parse(st.last_anchor.anchored_at) >= interval || st.pending_receipts >= ANCHOR_BATCH_RECEIPTS;
     if (!due) return { anchored: 0, skipped: "not due" };
     const r = await anchorPending(sql, st.chain_id);
     statusCache = null;

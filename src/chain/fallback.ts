@@ -6,7 +6,7 @@
  * With a paid archive RPC as the primary, the fallback is never used.
  */
 import type { Transfer, VestingReads } from "@/core/types";
-import type { BlockRef, ChainAdapter, TransferQuery } from "./adapter";
+import type { BlockRef, ChainAdapter, TransferConfirmation, TransferQuery } from "./adapter";
 import { ArchiveRequired } from "./evm";
 
 export class ArchiveFallbackAdapter implements ChainAdapter {
@@ -56,7 +56,7 @@ export class ArchiveFallbackAdapter implements ChainAdapter {
   readVesting(contract: `0x${string}`, token: `0x${string}`, blockNumber?: bigint): Promise<VestingReads | null> {
     return this.run((a) => a.readVesting(contract, token, blockNumber));
   }
-  confirmTransfer(t: Transfer): Promise<boolean> {
+  confirmTransfer(t: Transfer): Promise<TransferConfirmation> {
     return this.run((a) => a.confirmTransfer(t));
   }
   getCode(address: `0x${string}`): Promise<`0x${string}` | undefined> {

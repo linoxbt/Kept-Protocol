@@ -147,12 +147,15 @@ export async function diffVersions(commitmentId: string, fromV: number, toV: num
   return { from, to, changes, changeKind: to.change_kind, textDiff, retroactive, evidenceAvailable };
 }
 
-/** Transfers for every version's watched addresses, from the cache (optionally refreshing it first). */
+/**
+ * Transfers for every version's watched addresses, from the cache (optionally refreshing it first).
+ * Each version's read starts at its own window start: no method counts a transfer before it.
+ */
 export async function evidenceFor(specs: CommitmentSpec[], sql: Sql, refresh: boolean) {
   if (refresh) for (const s of specs) await collectEvidence(s, { sql, includeUnfinalized: false });
   const all = new Map<string, Awaited<ReturnType<typeof cachedTransfers>>[number]>();
   for (const s of specs) {
-    const rows = await cachedTransfers(sql, s.chain_id, s.token.address, watchedAddresses(s), 0n, 2n ** 63n);
+    const rows = await cachedTransfers(sql, s.chain_id, s.token.address, watchedAddresses(s), 0n, 2n ** 63n, { from: Math.floor(Date.parse(s.window.start) / 1000) });
     for (const t of rows) all.set(`${t.txHash}:${t.logIndex}`, t);
   }
   return [...all.values()].sort((a, b) => (a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1));

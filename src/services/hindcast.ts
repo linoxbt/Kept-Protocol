@@ -10,6 +10,7 @@ import { db, type Sql } from "@/db/client";
 import { codeCommit } from "@/lib/env";
 import { newId } from "@/lib/ids";
 import { listVersions, loadCommitment } from "./commitments";
+import { firstBlockAtOrAfter } from "./evidence";
 import { evidenceFor } from "./precedent";
 import { insertReceipt } from "./receipts";
 import { Invalid, NotFound } from "./sources";
@@ -78,21 +79,27 @@ export async function runHindcastFor(
   const covered = await coveredUntil(specs, from, sql);
   if (covered < to) to = Math.floor(covered);
   if (!(to > from)) throw new Invalid("chain evidence for this commitment has not been scanned past the start of the replay yet");
+  const latest = chosen[chosen.length - 1];
   const vestingSpec = specs.find((s) => s.vesting);
   const vesting = vestingSpec ? await getChain(vestingSpec.chain_id).primary.readVesting(vestingSpec.vesting!.contract as `0x${string}`, vestingSpec.token.address as `0x${string}`).catch(() => null) : null;
   const result = runHindcast(
     chosen.map((v) => ({ version: v.version, spec: v.spec, publishedAt: Math.floor(v.published_at.getTime() / 1000) })),
     transfers.filter((t) => t.blockTime <= to),
-    { from, to, vesting, confirmation: "confirmed", blockAt: () => 0n },
+    // A replay reads one provider's cached logs and is never re-confirmed on a second provider, so it
+    // can show a violation as At risk but never sign a Breached verdict.
+    { from, to, vesting, confirmation: "replay", blockAt: () => 0n },
   );
+  // The block range actually replayed: first block at or after `from` through the last at or before `to`.
+  const primary = getChain(latest.spec.chain_id).primary;
+  const [fromBlock, toBlock] = await Promise.all([firstBlockAtOrAfter(primary, from), primary.blockAtOrBefore(to)]);
 
-  const latest = chosen[chosen.length - 1];
   const id = newId("kh");
   const summary = {
     run_id: id,
     range: { from: new Date(from * 1000).toISOString(), to: new Date(to * 1000).toISOString() },
     lanes: result.lanes.map((l) => ({ version: l.version, changes: l.changes, first_breached_at: l.firstBreachedAt, first_verified_final_at: l.firstVerifiedFinalAt })),
     divergences: result.divergences.length,
+    confirmation: "replay: not re-confirmed on a second provider; violations show At risk",
   };
   return sql.begin(async (tx) => {
     await tx`select 1 from commitments where id = ${commitmentId} for update`;
@@ -109,12 +116,12 @@ export async function runHindcastFor(
         chain_id: latest.spec.chain_id,
         token: latest.spec.token.address,
         subjects: latest.spec.subjects.map((s) => s.address),
-        from_block: transfers[0]?.blockNumber.toString() ?? "0",
-        to_block: transfers.at(-1)?.blockNumber.toString() ?? "0",
+        from_block: fromBlock.toString(),
+        to_block: toBlock.toString(),
         to_block_finalized: true,
         to_block_time: to,
       },
-      evidence: transfers.slice(0, 500).map((t) => ({ tx_hash: t.txHash, log_index: t.logIndex, block_number: t.blockNumber.toString(), block_time: t.blockTime, from: t.from, to: t.to, amount: t.amount.toString() })),
+      evidence: transfers.filter((t) => t.blockTime <= to).slice(0, 500).map((t) => ({ tx_hash: t.txHash, log_index: t.logIndex, block_number: t.blockNumber.toString(), block_time: t.blockTime, from: t.from, to: t.to, amount: t.amount.toString() })),
       result: {
         status: result.lanes.at(-1)!.points.at(-1)!.status,
         final: result.lanes.at(-1)!.points.at(-1)!.final,

@@ -70,3 +70,20 @@ describe("Precedent sees every relaxation (audit B4)", () => {
     expect(attr?.to).toMatch(/=unconfirmed$/);
   });
 });
+
+describe("Hindcast replays are never re-confirmed (audit Bugs 17)", () => {
+  it("shows At risk where the evidence would be a breach, and still marks where it would be", () => {
+    const tx = transfer({ from: TEAM, to: BUYER, amount: 4_000_000n * E18, at: "2026-12-15" });
+    const res = runHindcast([{ version: 1, spec: v1, publishedAt: t("2026-03-01") }], [tx], {
+      from: t("2026-03-01"),
+      to: t("2027-03-05"),
+      vesting: null,
+      confirmation: "replay",
+      blockAt: () => 1n,
+    });
+    const [lane] = res.lanes;
+    expect(lane.points.some((p) => p.status === "breached")).toBe(false);
+    expect(lane.points.find((p) => p.t === tx.blockTime)?.status).toBe("at_risk");
+    expect(lane.firstBreachedAt).toBe(tx.blockTime);
+  });
+});

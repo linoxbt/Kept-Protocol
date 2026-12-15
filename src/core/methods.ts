@@ -223,7 +223,9 @@ export function burnV1(spec: CommitmentSpec, ev: Evidence): MethodResult {
     ),
   );
   const burned = sum(counted.map((t) => t.amount));
-  const others = ev.transfers.filter((t) => lc(t.token) === token && burnSet.has(lc(t.to)) && lc(t.from) !== executor).length;
+  const others = ev.transfers.filter(
+    (t) => lc(t.token) === token && burnSet.has(lc(t.to)) && lc(t.from) !== executor && t.blockTime >= start && t.blockTime < end,
+  ).length;
   if (others) notes.push(`${others} burn transfer(s) from non-executor addresses were not counted`);
 
   const met = compare(burned, spec.comparator === "lte" ? "lte" : "gte", threshold);

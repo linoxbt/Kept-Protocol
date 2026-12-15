@@ -7,7 +7,11 @@ import { formatUnits } from "./amounts";
 import { statedVestedAt, vestingSlackSeconds } from "./methods";
 import type { AttributionLevel, CommitmentSpec, MethodResult, Status, Subject, Transfer } from "./types";
 
-export type ProviderConfirmation = "confirmed" | "disagreed" | "unavailable" | "not_needed";
+/**
+ * "replay": a Hindcast replay of one provider's cached logs. It is never re-confirmed on a second
+ * provider, so a replayed violation shows At risk, never Breached.
+ */
+export type ProviderConfirmation = "confirmed" | "disagreed" | "unavailable" | "not_needed" | "replay";
 
 export interface StatusDecision {
   status: Status;
@@ -112,7 +116,11 @@ export function deriveStatus(
         return { status: "at_risk", final: false, reason: `${what}; addresses with confirmed attribution stayed within the limit (the excess left addresses whose attribution is unconfirmed), so this cannot be a breach` };
       }
       if (confirmation === "disagreed") {
-        return { status: "at_risk", final: false, reason: `${what}; evidence providers disagree, incident opened` };
+        // runCheck records an incident for every live disagreement (see services/incidents).
+        return { status: "at_risk", final: false, reason: `${what}; evidence providers disagree, recorded as an incident for review` };
+      }
+      if (confirmation === "replay") {
+        return { status: "at_risk", final: false, reason: `${what}; replayed from one provider's logs and not re-confirmed on a second provider, so a replay cannot show a breach` };
       }
       if (confirmation !== "confirmed" && confirmation !== "not_needed") {
         return { status: "at_risk", final: false, reason: `${what}; awaiting confirmation from a second evidence provider` };

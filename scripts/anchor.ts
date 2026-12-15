@@ -1,15 +1,17 @@
 /**
- * Anchors every unanchored receipt: Merkle root → EAS attestation on Base.
+ * Anchors every unanchored receipt now: Merkle root → EAS attestation on Base. (The worker also
+ * anchors on its own every ANCHOR_INTERVAL_S, default 6 hours, or once 500 receipts wait, but only
+ * while the operator key holds a little ETH.)
  *   npm run anchor -- --register-schema   one-time: registers the anchor schema (idempotent)
  *   npm run anchor                         attests the pending root
  * Needs ANCHOR_PRIVATE_KEY (funded with a little ETH on the target chain) and DATABASE_URL.
  * ANCHOR_CHAIN_ID=84532 targets Base Sepolia.
  */
 import { closeDb } from "../src/db/client";
-import { anchorPending, registerAnchorSchema, schemaUid } from "../src/services/anchor";
+import { anchorChainId, anchorPending, registerAnchorSchema, schemaUid } from "../src/services/anchor";
 
 async function main() {
-  const chainId = Number(process.env.ANCHOR_CHAIN_ID ?? 8453);
+  const chainId = anchorChainId();
   if (process.argv.includes("--register-schema")) {
     const r = await registerAnchorSchema(chainId);
     console.log(r.tx ? `registered schema ${r.uid} in ${r.tx}` : `schema ${r.uid} already registered`);

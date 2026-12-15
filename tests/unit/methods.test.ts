@@ -256,3 +256,37 @@ describe("burning locked tokens (audit B7, erc20_outflow_v1 v2)", () => {
     expect(deriveStatus(spec, r, "confirmed").status).toBe("verified");
   });
 });
+
+describe("burn_v1 notes respect the window (audit Bugs 18)", () => {
+  it("only counts non-executor burns inside the period in its note", () => {
+    const spec = lockSpec({
+      category: "burn",
+      method_id: "burn_v1",
+      comparator: "gte",
+      threshold: "100",
+      threshold_base_units: (100n * E18).toString(),
+      window: { start: "2026-03-01T00:00:00.000Z", end: "2026-06-01T00:00:00.000Z" },
+      burn: { executor: TEAM, burn_addresses: [DEAD] },
+    });
+    const inside = transfer({ from: TEAM2, to: DEAD, amount: E18, at: "2026-04-01" });
+    const before = transfer({ from: TEAM2, to: DEAD, amount: E18, at: "2026-01-01" });
+    const after = transfer({ from: TEAM2, to: DEAD, amount: E18, at: "2026-07-01" });
+    const r = burnV1(spec, evidence([inside, before, after], "2026-08-01"));
+    expect(r.notes.join(" ")).toMatch(/^1 burn transfer\(s\) from non-executor/);
+  });
+});
+
+describe("status reasons (audit Missing 5, Bugs 17)", () => {
+  const spec = lockSpec();
+  const out = transfer({ from: TEAM, to: BUYER, amount: E18, at: "2026-05-01" });
+  const r = erc20OutflowV1(spec, evidence([out], "2026-06-01"));
+  it("says a disagreement is recorded as an incident", () => {
+    expect(deriveStatus(spec, r, "disagreed")).toMatchObject({ status: "at_risk", final: false });
+    expect(deriveStatus(spec, r, "disagreed").reason).toMatch(/recorded as an incident for review/);
+  });
+  it("never shows a replay as Breached", () => {
+    const d = deriveStatus(spec, r, "replay");
+    expect(d).toMatchObject({ status: "at_risk", final: false });
+    expect(d.reason).toMatch(/not re-confirmed on a second provider/);
+  });
+});
