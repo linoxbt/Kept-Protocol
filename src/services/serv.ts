@@ -2,6 +2,7 @@ import { db, type Sql } from "@/db/client";
 import { env } from "@/lib/env";
 import { newId } from "@/lib/ids";
 import type { BudgetHold, CallRecord } from "@/extraction/pipeline";
+import { graphIdsFromEnv, GraphRoutingClient } from "@/serv/graph";
 import { estimateCostUsd, featureMultiplier, OpenServClient, ServError, worstCaseCostUsd, type ServClient, type ServRequest } from "@/serv/client";
 
 /** Serialises budget reservations across every web and worker process. */
@@ -10,7 +11,7 @@ const BUDGET_LOCK = 0x4b45505442; // "KEPTB"
 const HOLD_TTL_MINUTES = 15;
 
 let override: ServClient | null = null;
-let live: OpenServClient | null = null;
+let live: ServClient | null = null;
 
 /** Tests and the Grifter offline mode inject a recorded client. */
 export function setServClient(client: ServClient | null): void {
@@ -21,7 +22,11 @@ export function servClient(): ServClient | null {
   if (override) return override;
   const key = env().SERV_API_KEY;
   if (!key) return null;
-  live ??= new OpenServClient(key, env().SERV_BASE_URL);
+  if (!live) {
+    const direct = new OpenServClient(key, env().SERV_BASE_URL);
+    const graphs = graphIdsFromEnv();
+    live = Object.keys(graphs).length ? new GraphRoutingClient(direct, graphs, key, env().SERV_BASE_URL) : direct;
+  }
   return live;
 }
 
@@ -81,10 +86,22 @@ export function meterFor(extractionId: string | null, sql: Sql = db()) {
     await sql`
       with released as (delete from serv_budget_holds where id = ${rec.hold?.id ?? null})
       insert into serv_calls (id, extraction_id, call_site, model_id, prompt_version, prompt_sha256, input_tokens, output_tokens, latency_ms, retries, outcome, error, est_cost_usd)
-      values (${newId("ksv")}, ${extractionId}, ${rec.callSite}, ${rec.model}, ${rec.promptVersion}, ${rec.promptSha256},
+      values (${newId("ksv")}, ${extractionId}, ${rec.callSite}, ${modelIdFor(rec)}, ${rec.promptVersion}, ${rec.promptSha256},
               ${rec.response?.usage?.input_tokens ?? null}, ${rec.response?.usage?.output_tokens ?? null}, ${rec.response?.latencyMs ?? null},
               ${retries}, ${rec.outcome}, ${rec.error ?? null}, ${cost})`;
   };
+}
+
+/**
+ * The model_id stored for a call. A graph answer is stored under its `gr_` id, and a call whose
+ * graph failed is stored as "<model> (graph gr_… fell back)", so the status page can count how
+ * many calls Graph Sharding actually served. Cost is still budgeted at the direct model's price.
+ */
+export function modelIdFor(rec: Pick<CallRecord, "model" | "response">): string {
+  const r = rec.response;
+  if (r?.route === "graph" && r.graphId) return r.graphId;
+  if (r?.graphId) return `${rec.model} (graph ${r.graphId} fell back)`;
+  return rec.model;
 }
 
 /** Pipeline dependencies that meter every call and enforce the daily budget per call. */
@@ -98,13 +115,16 @@ export interface ServStats {
   perCommitment: number;
   costUsd: number;
   byCallSite: { call_site: string; calls: number }[];
+  /** Calls answered by a SERV Graph Sharding graph, per graph id. */
+  byGraph: { graph_id: string; call_site: string; calls: number }[];
 }
 
 export async function servStats(sql: Sql = db()): Promise<ServStats> {
-  const [[t], [c], sites] = await Promise.all([
+  const [[t], [c], sites, graphs] = await Promise.all([
     sql<{ calls: number; cost: string | null }[]>`select count(*)::int as calls, sum(est_cost_usd)::text as cost from serv_calls`,
     sql<{ n: number }[]>`select count(*)::int as n from commitments`,
     sql<{ call_site: string; calls: number }[]>`select call_site, count(*)::int as calls from serv_calls group by call_site order by call_site`,
+    sql<{ graph_id: string; call_site: string; calls: number }[]>`select model_id as graph_id, call_site, count(*)::int as calls from serv_calls where left(model_id, 3) = 'gr_' group by model_id, call_site order by call_site`,
   ]);
   return {
     calls: t.calls,
@@ -112,5 +132,6 @@ export async function servStats(sql: Sql = db()): Promise<ServStats> {
     perCommitment: c.n ? Math.round((t.calls / c.n) * 10) / 10 : 0,
     costUsd: Number(t.cost ?? 0),
     byCallSite: sites,
+    byGraph: graphs,
   };
 }

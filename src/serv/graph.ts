@@ -1,0 +1,156 @@
+/**
+ * SERV Graph Sharding route.
+ *
+ * A graph is built once in the OpenServ console from a plain-language prompt (graphs/*.prompt.md)
+ * and gets a `gr_` id. Calling it is a normal /v1/responses request with the graph id as the
+ * model. Kept sends each call site to its own graph when an id is configured:
+ *
+ *   SERV_GRAPH_LOCATE_ID    locate   (find the promises in a document)
+ *   SERV_GRAPH_EXTRACT_ID   extract  (turn one promise into checkable fields)
+ *   SERV_GRAPH_CLASSIFY_ID  classify (apply the verification policy matrix)
+ *
+ * The graph's answer goes through exactly the same Zod schema, substring and grounding checks as
+ * the direct route: a graph is a better reader, never a judge. If a graph run fails (a beta graph
+ * can return 502 "Graph run failed"), the call falls back to the direct SERV Reasoning route, and
+ * the response says so, so metering and the status page show which route answered.
+ */
+import { ServError, type CallSite, type ServClient, type ServRequest, type ServResponse } from "./client";
+
+export type GraphIds = Partial<Record<CallSite, string>>;
+
+const GRAPH_ID = /^gr_[A-Za-z0-9_-]+$/;
+
+export function isGraphId(id: string | undefined | null): id is string {
+  return !!id && GRAPH_ID.test(id);
+}
+
+/** Reads the three SERV_GRAPH_*_ID variables. Anything that is not a `gr_` id is ignored. */
+export function graphIdsFromEnv(source: Record<string, string | undefined> = process.env): GraphIds {
+  const ids: GraphIds = {};
+  const pairs: [CallSite, string | undefined][] = [
+    ["locate", source.SERV_GRAPH_LOCATE_ID],
+    ["extract", source.SERV_GRAPH_EXTRACT_ID],
+    ["classify", source.SERV_GRAPH_CLASSIFY_ID],
+  ];
+  for (const [site, id] of pairs) if (isGraphId(id?.trim())) ids[site] = id!.trim();
+  return ids;
+}
+
+/**
+ * Wire body for POST /v1/responses with a graph id as the model. The system prompt goes in
+ * `instructions` (SERV requires one on every request); the fenced, untrusted document goes in
+ * `input`. With `strictFormat` the JSON schema rides in `text.format`; without it (for a graph
+ * that rejects text.format) the schema is restated at the end of the instructions instead.
+ */
+export function graphRequestBody(graphId: string, req: ServRequest, strictFormat = true): object {
+  const schemaNote = `\n\nReturn only one JSON object that matches this JSON Schema, with no prose and no code fence:\n${JSON.stringify(req.jsonSchema.schema)}`;
+  return {
+    model: graphId,
+    instructions: strictFormat ? req.prompt.text : req.prompt.text + schemaNote,
+    input: req.user,
+    max_output_tokens: req.maxTokens,
+    stream: false,
+    ...(strictFormat
+      ? { text: { format: { type: "json_schema", name: req.jsonSchema.name, strict: req.jsonSchema.strict, schema: req.jsonSchema.schema } } }
+      : {}),
+  };
+}
+
+interface ResponsesBody {
+  model?: string;
+  status?: string;
+  output_text?: string;
+  output?: { type?: string; content?: { type?: string; text?: string; refusal?: string }[] }[];
+  usage?: { input_tokens?: number; output_tokens?: number };
+  incomplete_details?: { reason?: string } | null;
+}
+
+/** Strips a ```json fence some graphs wrap their answer in. Exported for tests. */
+export function unfence(text: string): string {
+  const m = text.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return m ? m[1] : text.trim();
+}
+
+/** Turns a /v1/responses body into Kept's ServResponse. Exported for tests. */
+export function parseGraphResponse(graphId: string, json: ResponsesBody, latencyMs: number): ServResponse {
+  const parts = json.output?.flatMap((o) => o.content ?? []) ?? [];
+  const refused = parts.some((p) => p.type === "refusal" || p.refusal);
+  const text = json.output_text ?? parts.filter((p) => p.type === "output_text" && typeof p.text === "string").map((p) => p.text).join("");
+  const truncated = json.status === "incomplete" && json.incomplete_details?.reason === "max_output_tokens";
+  return {
+    content: refused || !text ? null : unfence(text),
+    finishReason: truncated ? "length" : (json.status ?? "completed"),
+    model: graphId,
+    usage: json.usage ? { input_tokens: json.usage.input_tokens ?? 0, output_tokens: json.usage.output_tokens ?? 0 } : null,
+    latencyMs,
+    retries: 0,
+    route: "graph",
+    graphId,
+  };
+}
+
+/**
+ * Sends a call site to its graph, and falls back to the direct client when the graph run fails.
+ * A 401 is not retried on the direct route: the same key would be refused there too.
+ */
+export class GraphRoutingClient implements ServClient {
+  readonly live: boolean;
+
+  constructor(
+    private readonly direct: ServClient,
+    private readonly graphs: GraphIds,
+    private readonly apiKey: string,
+    private readonly baseUrl = "https://inference-api.openserv.ai/v1",
+    private readonly timeoutMs = 180_000,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {
+    this.live = direct.live;
+  }
+
+  graphFor(callSite: CallSite): string | undefined {
+    return this.graphs[callSite];
+  }
+
+  async complete(req: ServRequest): Promise<ServResponse> {
+    const graphId = this.graphFor(req.callSite);
+    if (!graphId) return { ...(await this.direct.complete(req)), route: "direct" };
+    let graphError: string;
+    try {
+      return await this.runGraph(graphId, req);
+    } catch (e) {
+      if (e instanceof ServError && e.kind === "auth") throw e;
+      graphError = e instanceof Error ? e.message : String(e);
+    }
+    const res = await this.direct.complete(req);
+    // The failed graph run may still have been billed, so it counts as one more retry.
+    return { ...res, retries: res.retries + 1, route: "direct", graphId, graphError };
+  }
+
+  private async post(body: object): Promise<Response> {
+    try {
+      return await this.fetchImpl(`${this.baseUrl}/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${this.apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (e) {
+      throw new ServError(`graph request failed: ${e instanceof Error ? e.message : e}`, "timeout");
+    }
+  }
+
+  async runGraph(graphId: string, req: ServRequest): Promise<ServResponse> {
+    const t0 = Date.now();
+    let res = await this.post(graphRequestBody(graphId, req, true));
+    // Some graphs do not accept text.format; restate the schema in the instructions and retry once.
+    if (res.status === 400) res = await this.post(graphRequestBody(graphId, req, false));
+    if (res.status === 401 || res.status === 403) throw new ServError("SERV rejected the API key", "auth", res.status);
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new ServError(`graph ${graphId} ${res.status}: ${detail.slice(0, 200)}`, res.status >= 500 ? "upstream" : "bad_request", res.status);
+    }
+    const json = (await res.json()) as ResponsesBody;
+    if (json.status === "failed") throw new ServError(`graph ${graphId} run failed`, "upstream");
+    return parseGraphResponse(graphId, json, Date.now() - t0);
+  }
+}

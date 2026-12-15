@@ -70,7 +70,7 @@ async function Admin() {
         <form method="post" action="/api/admin/logout"><button className="btn btn-quiet text-xs">sign out</button></form>
       </div>
       <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-px bg-line proof mb-10 text-sm">
-        <div className="bg-panel p-4"><p className="label">SERV</p><p className={servAvailable() ? "text-verified" : "text-atrisk"}>{servAvailable() ? "configured" : "paused (no SERV_API_KEY)"}</p><p className="text-xs text-muted mono">${spent.toFixed(3)} of ${env().SERV_DAILY_BUDGET_USD} today · {stats.calls} calls total</p></div>
+        <div className="bg-panel p-4"><p className="label">SERV</p><p className={servAvailable() ? "text-verified" : "text-atrisk"}>{servAvailable() ? "configured" : "paused (no SERV_API_KEY)"}</p><p className="text-xs text-muted mono">${spent.toFixed(3)} of ${env().SERV_DAILY_BUDGET_USD} today · {stats.calls} calls total</p>{stats.byGraph.length ? <p className="text-xs text-muted mono">Graph Sharding: {stats.byGraph.map((g) => `${g.call_site} ${g.calls} via ${g.graph_id}`).join(" · ")}</p> : <p className="text-xs text-muted mono">Graph Sharding: no graph calls yet</p>}</div>
         <div className="bg-panel p-4"><p className="label">Signer</p><p className="mono text-xs break-all">{signer}</p>{isDevSigner(signer) ? <p className="text-xs text-atrisk">public development key</p> : null}</div>
         <div className="bg-panel p-4">
           <p className="label">Anchoring (EAS, chain {anchor?.chain_id ?? "?"})</p>

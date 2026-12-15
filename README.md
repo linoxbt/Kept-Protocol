@@ -10,6 +10,12 @@ Built for SERV Hackathon Edition 02 (Open Track).
 
 ---
 
+## SERV Graph Sharding (Expansion Round)
+
+Kept's three reading steps (locate, extract, classify) run as SERV Graph Sharding graphs when their
+`gr_` ids are set, with the same validation as before and a per-call fallback to SERV Reasoning.
+Graph prompts, setup steps and env vars are in [`graphs/`](graphs/README.md).
+
 ## What it does
 
 | Capability | What you get |

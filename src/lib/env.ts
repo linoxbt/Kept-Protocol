@@ -12,6 +12,10 @@ const Env = z.object({
   SERV_API_KEY: z.string().optional(),
   SERV_BASE_URL: z.string().url().default("https://inference-api.openserv.ai/v1"),
   SERV_DAILY_BUDGET_USD: z.coerce.number().positive().default(5),
+  /** SERV Graph Sharding graph ids (gr_…) per call site. Unset: that step calls SERV Reasoning directly. */
+  SERV_GRAPH_LOCATE_ID: z.string().regex(/^gr_[A-Za-z0-9_-]+$/).optional(),
+  SERV_GRAPH_EXTRACT_ID: z.string().regex(/^gr_[A-Za-z0-9_-]+$/).optional(),
+  SERV_GRAPH_CLASSIFY_ID: z.string().regex(/^gr_[A-Za-z0-9_-]+$/).optional(),
   BASE_RPC_URL: z.string().url().default("https://base-rpc.publicnode.com"),
   /** An independent RPC used to confirm breach evidence (two-provider rule). */
   BASE_RPC_URL_CONFIRM: z.string().url().default("https://mainnet.base.org"),
