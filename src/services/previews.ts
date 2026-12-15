@@ -64,6 +64,29 @@ export async function getPublicPreview(id: string, sql: Sql = db()): Promise<Ext
 }
 
 /** Plain-language meaning of each draft flag, for readers who are not reviewers. */
+/**
+ * Flags that stop a preview from showing "Ready to check" even when a method applies. Matched by
+ * flag name (also "NAME: detail"), so flags added by the extraction pipeline count as soon as they
+ * appear, whether or not the pipeline also blocks them in confidence and rules.
+ */
+export const BLOCKING_FLAGS = [
+  "MISSING_START_DATE",
+  "MISSING_ADDRESS",
+  "INVALID_ADDRESS",
+  "UNGROUNDED_ADDRESS",
+  "SERV_OUTPUT_INVALID",
+  "UNIT_MISMATCH",
+  "THIRD_PARTY_ADDRESS",
+  "ADDRESS_FROM_CONTEXT",
+  "NUMBER_FROM_CONTEXT",
+  "ADJACENT_INJECTION",
+  "INVALID_AMOUNT",
+] as const;
+
+export function hasBlockingFlag(flags: readonly string[]): boolean {
+  return flags.some((f) => BLOCKING_FLAGS.some((b) => f === b || f.startsWith(`${b}:`)));
+}
+
 export const FLAG_HELP: Record<string, string> = {
   SOURCE_CONTAINS_INSTRUCTIONS: "The page contains text addressed to AI systems. Kept ignored it.",
   SPAN_NOT_IN_SOURCE: "The quote was not found word for word on the page, so it was dropped.",
@@ -88,4 +111,11 @@ export const FLAG_HELP: Record<string, string> = {
   CONTRADICTION: "The page says something that contradicts this elsewhere.",
   SERV_OUTPUT_INVALID: "The model's answer could not be used for this passage.",
   EXTERNAL_EVIDENCE: "Checking this needs evidence from outside the chain.",
+  UNIT_MISMATCH: "The page states this amount in a different unit (for example a % of supply), not as a token count.",
+  THIRD_PARTY_ADDRESS: "An address named here belongs to someone other than the project (for example an exchange or another protocol).",
+  ADDRESS_FROM_CONTEXT: "An address was taken from the text around this promise, not from the promise itself.",
+  NUMBER_FROM_CONTEXT: "A number was taken from the text around this promise, not from the promise itself.",
+  ADJACENT_INJECTION: "Text addressed to AI systems sits next to this promise, so its reading is not trusted.",
+  INVALID_AMOUNT: "The amount is not a plain number.",
+  SOURCE_TRUNCATED: "The page was longer than Kept reads, so part of it was not read.",
 };

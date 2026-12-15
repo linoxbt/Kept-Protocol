@@ -22,6 +22,28 @@ export function FollowForm({ commitmentId }: { commitmentId: string }) {
     return j;
   }
 
+  /** Back to the endpoint form (keeping the URL), e.g. after fixing an endpoint the code never reached. */
+  function restart() {
+    setStarted(null);
+    setCode("");
+    setErr(null);
+    setActive(false);
+  }
+
+  async function resend() {
+    if (!started) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const r = await call(`/api/v1/follows/${started.id}`, { action: "resend", token: started.manage_token });
+      setStarted({ ...started, verification_sent: !!r.verification_sent, error: r.error ?? null });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!open) return <button className="btn btn-quiet" onClick={() => setOpen(true)}>Follow with a webhook</button>;
 
   if (active && started) {
@@ -93,13 +115,22 @@ export function FollowForm({ commitmentId }: { commitmentId: string }) {
           <p className="text-sm text-muted">
             {started.verification_sent
               ? "A kept.follow.verify event with a 6-digit code was sent to your endpoint. Enter it here."
-              : `The code could not be delivered (${started.error ?? "unknown error"}). Fix the endpoint and start again.`}
+              : `The code could not be delivered (${started.error ?? "unknown error"}). Fix the endpoint, then send the code again, or start again with another endpoint.`}
           </p>
           <label className="block">
             <span className="label block mb-1">Code from your endpoint</span>
             <input className="input mono" inputMode="numeric" required pattern="[0-9]{6}" value={code} onChange={(e) => setCode(e.target.value)} />
           </label>
-          <button className="btn" disabled={busy || !started.verification_sent}>{busy ? "Checking…" : "Activate"}</button>
+          <div className="flex flex-wrap gap-2">
+            <button className="btn" disabled={busy || !started.verification_sent}>{busy ? "Working…" : "Activate"}</button>
+            <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => void resend()}>
+              {started.verification_sent ? "Send a new code" : "Send the code again"}
+            </button>
+            <button type="button" className="btn btn-quiet" disabled={busy} onClick={restart}>Start again</button>
+          </div>
+          <p className="text-xs text-muted">
+            You can also finish later on <Link className="link" href={`/follows/${started.id}`}>this follow&apos;s page</Link> with your manage token.
+          </p>
         </form>
       )}
       {err ? <p className="text-xs text-breached" role="alert">{err}</p> : null}

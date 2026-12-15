@@ -39,7 +39,7 @@ export function ActionButton({ endpoint, body, label, confirmText, next }: { end
       >
         {busy ? (elapsed !== null ? `running… ${Math.round(elapsed / 1000)}s` : "working…") : label}
       </button>
-      {msg ? <span className="text-xs text-breached max-w-xs">{msg}</span> : null}
+      {msg ? <span className="text-xs text-breached max-w-xs" role="alert">{msg}</span> : null}
     </span>
   );
 }
@@ -59,17 +59,23 @@ export function DisputeDecision({ id, status }: { id: string; status: string }) 
       const j = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) setMsg(String(j.detail ?? j.title ?? res.statusText));
       else router.refresh();
+    } catch (e) {
+      // A network failure or dropped connection: say so instead of leaving the buttons silently re-enabled.
+      setMsg(e instanceof Error ? `the decision could not be sent: ${e.message}` : "the decision could not be sent");
     } finally {
       setBusy(false);
     }
   };
   return (
     <div className="mt-2 flex flex-col sm:flex-row gap-2 items-start">
-      <input className="input text-xs sm:max-w-sm" aria-label="Decision note" placeholder="note for the record (required)" value={note} onChange={(e) => setNote(e.target.value)} />
+      <label className="text-xs sm:max-w-sm w-full">
+        <span className="label block mb-1">Decision note (required, at least 5 characters)</span>
+        <input className="input text-xs" placeholder="note for the record" value={note} onChange={(e) => setNote(e.target.value)} />
+      </label>
       {actions.map((a) => (
         <button key={a} className="btn btn-quiet" disabled={busy || note.trim().length < 5} onClick={() => act(a)}>{a}</button>
       ))}
-      {msg ? <span className="text-xs text-breached">{msg}</span> : null}
+      {msg ? <span className="text-xs text-breached" role="alert">{msg}</span> : null}
     </div>
   );
 }

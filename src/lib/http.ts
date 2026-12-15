@@ -10,6 +10,7 @@ import { CaptureError } from "@/extraction/capture";
 import { signBody } from "@/receipts/signer";
 import { ServError } from "@/serv/client";
 import { RateLimited } from "@/services/preview";
+import { hit } from "@/services/ratelimit";
 import { Conflict, Invalid, NotFound } from "@/services/sources";
 
 export class Problem extends Error {
@@ -43,6 +44,12 @@ export async function json(data: unknown, init: { status?: number; sign?: boolea
 
 /** Largest JSON body any endpoint accepts. Pasted try-it text is capped well below this by its schema. */
 export const MAX_JSON_BYTES = 256 * 1024;
+/**
+ * Body cap for the admin source route: its text field allows SOURCE_TEXT_MAX_CHARS characters, which
+ * is up to 4 bytes each in UTF-8 plus JSON escaping, so the generic 256 KB cap would refuse valid input.
+ */
+export const SOURCE_TEXT_MAX_CHARS = 200_000;
+export const MAX_SOURCE_JSON_BYTES = SOURCE_TEXT_MAX_CHARS * 4 + 64 * 1024;
 /** Largest form body (admin sign-in and setup). */
 export const MAX_FORM_BYTES = 16 * 1024;
 
@@ -73,6 +80,7 @@ export async function readCapped(req: Request, max: number): Promise<string> {
 
 /** Reads a small urlencoded or multipart form with the byte cap; null when it cannot be parsed. */
 export async function readForm(req: Request): Promise<FormData | null> {
+  if (cookieAuthed(req)) assertSameSite(req);
   const text = await readCapped(req, MAX_FORM_BYTES);
   try {
     return await new Response(text, { headers: { "content-type": req.headers.get("content-type") ?? "application/x-www-form-urlencoded" } }).formData();
@@ -96,9 +104,69 @@ export function safeRedirectPath(next: string, fallback: string): string {
   }
 }
 
-export async function parseBody<T extends z.ZodType>(req: Request, schema: T): Promise<z.infer<T>> {
+/** True when the request carries the admin session cookie and no Authorization header (a browser session). */
+export function cookieAuthed(req: Request): boolean {
+  if (req.headers.get("authorization")) return false;
+  return /(?:^|;\s*)kept_session=[^;]+/.test(req.headers.get("cookie") ?? "");
+}
+
+function sameSiteHosts(req: Request): Set<string> {
+  const hosts = new Set<string>();
+  const add = (h: string | null | undefined) => {
+    const v = h?.split(",")[0].trim().toLowerCase();
+    if (v) hosts.add(v);
+  };
+  add(new URL(req.url).host);
+  add(req.headers.get("host"));
+  add(req.headers.get("x-forwarded-host"));
+  if (process.env.PUBLIC_BASE_URL) {
+    try {
+      add(new URL(process.env.PUBLIC_BASE_URL).host);
+    } catch {
+      // ignored: env() validates it elsewhere
+    }
+  }
+  return hosts;
+}
+
+/**
+ * Refuses a cross-site browser request. Uses Sec-Fetch-Site where the browser sends it (every
+ * current browser does), else the Origin header against this site's hosts (the request's own,
+ * Host, X-Forwarded-Host and PUBLIC_BASE_URL, so it works behind the Netlify proxy). A request with
+ * neither is not from a browser that could be driven cross-site, so it passes.
+ */
+export function assertSameSite(req: Request): void {
+  const refuse = () => new Problem(403, "Cross-site request refused", "this action must come from Kept's own pages");
+  const site = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (site) {
+    if (site === "same-origin" || site === "same-site" || site === "none") return;
+    throw refuse();
+  }
+  const origin = req.headers.get("origin");
+  if (!origin) return;
+  let host: string;
+  try {
+    host = new URL(origin).host.toLowerCase();
+  } catch {
+    throw refuse();
+  }
+  if (!sameSiteHosts(req).has(host)) throw refuse();
+}
+
+/**
+ * Parses a JSON body. A browser session (cookie, no Authorization) must also send
+ * application/json from the same site: SameSite=Lax alone would let another site POST text/plain
+ * "JSON" with the cookie in some navigations, and a JSON content type forces a CORS preflight.
+ * Bearer and anonymous callers (agents, x402, scripts) are unaffected.
+ */
+export async function parseBody<T extends z.ZodType>(req: Request, schema: T, opts: { maxBytes?: number } = {}): Promise<z.infer<T>> {
+  if (cookieAuthed(req)) {
+    const type = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (type !== "application/json") throw new Problem(415, "Unsupported media type", "send the body as application/json");
+    assertSameSite(req);
+  }
   let raw: unknown;
-  const text = await readCapped(req, MAX_JSON_BYTES);
+  const text = await readCapped(req, opts.maxBytes ?? MAX_JSON_BYTES);
   try {
     raw = JSON.parse(text);
   } catch {
@@ -112,9 +180,15 @@ export async function parseBody<T extends z.ZodType>(req: Request, schema: T): P
 /**
  * SHA-256 of the secret header the Netlify edge adds to every proxied request (x-kept-edge). Only
  * the hash is in the repository; the token itself lives in the deployed Netlify configuration.
- * KEPT_EDGE_TOKEN_SHA256 overrides it.
+ * KEPT_EDGE_TOKEN_SHA256 (64 hex characters) overrides it, so the token can be rotated without a
+ * code change; an empty or malformed value falls back to this constant.
  */
 const EDGE_TOKEN_SHA256 = "e0c3408dc352cf92f43033e468fef7ee024213f619f74fd361911be0f9728c85";
+
+export function edgeTokenSha256(): string {
+  const v = process.env.KEPT_EDGE_TOKEN_SHA256?.trim().toLowerCase();
+  return v && /^[0-9a-f]{64}$/.test(v) ? v : EDGE_TOKEN_SHA256;
+}
 
 /**
  * The caller's IP, from headers a client cannot forge:
@@ -122,13 +196,14 @@ const EDGE_TOKEN_SHA256 = "e0c3408dc352cf92f43033e468fef7ee024213f619f74fd361911
  *  2. otherwise Railway's x-real-ip, which the platform sets to the connecting address;
  *  3. otherwise the right-most X-Forwarded-For hop (appended by the nearest proxy).
  * Until the edge sends its header (KEPT_EDGE_STRICT unset), x-nf-client-connection-ip is also
- * accepted unproven, so visitors behind the edge do not all share Netlify's address.
+ * accepted unproven, so visitors behind the edge do not all share Netlify's address. Anyone can
+ * write that header when calling the origin directly, so every per-IP limit then also counts the
+ * connecting address (see peerIdentity and limitPeer): a spoofer is capped by their real address.
  * The left-most X-Forwarded-For entry is never used: the client writes it.
  */
 export function clientIp(req: Request): string {
   return rateLimitIdentity(clientIpInfo(req).ip);
 }
-
 /**
  * The identity rate limits key on. An IPv6 client controls at least a /64 (2^64 addresses), so
  * limiting per full address would not limit it at all; IPv6 is keyed on its /64 prefix.
@@ -148,23 +223,57 @@ export function rateLimitIdentity(ip: string): string {
   return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}::/64`;
 }
 
-export function clientIpInfo(req: Request): { ip: string; source: "edge" | "edge-unverified" | "real-ip" | "xff" | "none" } {
-  const nf = req.headers.get("x-nf-client-connection-ip")?.trim();
-  const given = req.headers.get("x-kept-edge");
-  if (nf && given) {
-    const want = Buffer.from(process.env.KEPT_EDGE_TOKEN_SHA256 ?? EDGE_TOKEN_SHA256, "hex");
-    const got = createHash("sha256").update(given).digest();
-    if (want.length === got.length && timingSafeEqual(want, got)) return { ip: nf, source: "edge" };
-  }
-  if (nf && process.env.KEPT_EDGE_STRICT !== "1") return { ip: nf, source: "edge-unverified" };
-  const real = req.headers.get("x-real-ip");
-  if (real) return { ip: real.trim(), source: "real-ip" };
+/** The connecting address as Railway's edge reports it (x-real-ip, else the right-most X-Forwarded-For hop). */
+function connectingAddress(req: Request): { ip: string; source: "real-ip" | "xff" } | null {
+  const real = req.headers.get("x-real-ip")?.trim();
+  if (real) return { ip: real, source: "real-ip" };
   const xff = req.headers.get("x-forwarded-for");
   if (xff) {
     const hops = xff.split(",").map((s) => s.trim()).filter(Boolean);
     if (hops.length) return { ip: hops[hops.length - 1], source: "xff" };
   }
-  return { ip: "unknown", source: "none" };
+  return null;
+}
+
+export function clientIpInfo(req: Request): { ip: string; source: "edge" | "edge-unverified" | "real-ip" | "xff" | "none" } {
+  const nf = req.headers.get("x-nf-client-connection-ip")?.trim();
+  const given = req.headers.get("x-kept-edge");
+  if (nf && given) {
+    const want = Buffer.from(edgeTokenSha256(), "hex");
+    const got = createHash("sha256").update(given).digest();
+    if (want.length === got.length && timingSafeEqual(want, got)) return { ip: nf, source: "edge" };
+  }
+  if (nf && process.env.KEPT_EDGE_STRICT !== "1") return { ip: nf, source: "edge-unverified" };
+  return connectingAddress(req) ?? { ip: "unknown", source: "none" };
+}
+
+/**
+ * The connecting address's rate-limit identity, but only while the client IP is taken from an
+ * unproven edge header (source "edge-unverified"); null when the client IP is already the
+ * connecting address or is proved by the edge token.
+ */
+export function peerIdentity(req: Request): string | null {
+  if (clientIpInfo(req).source !== "edge-unverified") return null;
+  return rateLimitIdentity(connectingAddress(req)?.ip ?? "unknown");
+}
+
+/**
+ * The connecting-address bucket allows this many times the per-IP limit. Real Netlify traffic
+ * arrives from many egress addresses, each carrying many visitors, so it needs headroom; a caller
+ * who sets x-nf-client-connection-ip on a direct request is capped at this multiple, whatever
+ * address they claim.
+ */
+export const PEER_LIMIT_FACTOR = 20;
+
+/**
+ * Applies a per-IP limit's companion bucket on the connecting address (no-op unless the client IP
+ * is unverified). Call it next to every per-IP limiter. Throws RateLimited (429) when exhausted.
+ */
+export async function limitPeer(req: Request, scope: string, perIpLimit: number, windowSeconds: number): Promise<void> {
+  const peer = peerIdentity(req);
+  if (!peer) return;
+  const r = await hit(`${scope}:peer:${peer}`, perIpLimit * PEER_LIMIT_FACTOR, windowSeconds);
+  if (!r.allowed) throw new RateLimited(r.resetAt, "too many requests from this connection; try again later");
 }
 
 /**
@@ -250,6 +359,19 @@ export function route<C>(handler: Handler<C>): Handler<C> {
       return toProblem(e, url.pathname);
     }
   };
+}
+
+/**
+ * The public origin to advertise in x402 payment requirements. PUBLIC_BASE_URL when set; outside
+ * production, the request's own origin; otherwise null (the caller answers 503), never a made-up
+ * localhost address. Forwarded-host headers are not used: a direct caller could set them to anything.
+ */
+export function x402Origin(req: Request): string | null {
+  const configured = process.env.PUBLIC_BASE_URL?.trim();
+  if (configured) return configured.replace(/\/$/, "");
+  if ((process.env.NODE_ENV ?? "development") === "production") return null;
+  const u = new URL(req.url);
+  return `${u.protocol}//${u.host}`;
 }
 
 export function baseUrl(req?: Request): string {

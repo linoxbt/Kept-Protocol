@@ -1,8 +1,11 @@
 # Netlify serves kept-protocol.netlify.app as an edge proxy in front of the Railway web service,
 # which runs the full Next.js app with no function time limit and reads its own bootstrapped
-# secrets. Netlify therefore needs no environment variables and holds no secrets.
+# secrets. The one value Netlify holds is KEPT_EDGE_TOKEN (Builds scope): the build command adds
+# it to the proxy rule below as the x-kept-edge header (redirects are read after the build), which
+# proves to the app that Netlify's client-IP header is genuine. Without it the header is left off.
+# The token itself is never committed; only its SHA-256 is (KEPT_EDGE_TOKEN_SHA256 on Railway).
 [build]
-  command = "mkdir -p netlify-edge && echo 'Kept Protocol' > netlify-edge/index.txt"
+  command = "mkdir -p netlify-edge && echo 'Kept Protocol' > netlify-edge/index.txt && node scripts/netlify-edge-config.mjs --if-token --out netlify.toml"
   publish = "netlify-edge"
 
 [build.environment]

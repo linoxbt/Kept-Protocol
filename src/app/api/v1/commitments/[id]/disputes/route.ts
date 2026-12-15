@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { clientIp, json, parseBody, route } from "@/lib/http";
+import { clientIp, json, limitPeer, parseBody, route } from "@/lib/http";
 import { listDisputes, openDispute } from "@/services/disputes";
 import { requesterHash } from "@/services/ratelimit";
 
@@ -21,6 +21,7 @@ const Body = z.object({
 /** Anyone may dispute a record (3 per requester per day). The admin reviews every dispute. */
 export const POST = route(async (req: Request, ctx: { params: Promise<{ id: string }> }) => {
   const { id } = await ctx.params;
+  await limitPeer(req, "dispute", 3, 86_400);
   const b = await parseBody(req, Body);
   const d = await openDispute({ commitmentId: id, reason: b.reason, evidenceUrl: b.evidence_url, contact: b.contact, requester: requesterHash(clientIp(req)) });
   return json(d, { status: 201 });

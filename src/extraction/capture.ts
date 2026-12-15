@@ -36,6 +36,7 @@ const V4_BLOCKED: [string, number][] = [
   ["172.16.0.0", 12],
   ["192.0.0.0", 24],
   ["192.0.2.0", 24],
+  ["192.88.99.0", 24], // deprecated 6to4 relay anycast
   ["192.168.0.0", 16],
   ["198.18.0.0", 15],
   ["198.51.100.0", 24],
@@ -43,6 +44,31 @@ const V4_BLOCKED: [string, number][] = [
   ["224.0.0.0", 4],
   ["240.0.0.0", 4],
 ];
+
+/** Parses an IPv6 address (with "::" and an optional dotted IPv4 tail) into 8 16-bit groups, or null. */
+export function parseIpv6(ip: string): number[] | null {
+  const a = ip.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (isIP(a) !== 6) return null;
+  const parts = a.split("::");
+  if (parts.length > 2) return null;
+  const expand = (s: string): number[] => {
+    if (!s) return [];
+    const out: number[] = [];
+    for (const g of s.split(":")) {
+      if (g.includes(".")) {
+        const n = ipv4ToInt(g);
+        out.push(n >>> 16, n & 0xffff);
+      } else out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const head = expand(parts[0]);
+  const tail = parts.length === 2 ? expand(parts[1]) : [];
+  const groups = parts.length === 2 ? [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail] : head;
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+const v4From = (hi: number, lo: number) => `${hi >>> 8}.${hi & 0xff}.${lo >>> 8}.${lo & 0xff}`;
 
 export function isBlockedIp(ip: string): boolean {
   const v = isIP(ip);
@@ -54,10 +80,22 @@ export function isBlockedIp(ip: string): boolean {
     });
   }
   if (v === 6) {
-    const a = ip.toLowerCase();
-    if (a === "::" || a === "::1") return true;
-    if (a.startsWith("::ffff:")) return isBlockedIp(a.slice(7));
-    return /^(fc|fd|fe8|fe9|fea|feb|ff)/.test(a.replace(/^0+/, "")) || a.startsWith("64:ff9b") || a.startsWith("2001:db8");
+    const g = parseIpv6(ip);
+    if (!g) return true;
+    const zero = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
+    if (zero(0, 6)) return true; // ::/96: unspecified, loopback and IPv4-compatible (deprecated)
+    if (zero(0, 5) && g[5] === 0xffff) return isBlockedIp(v4From(g[6], g[7])); // ::ffff:0:0/96 IPv4-mapped
+    if (zero(0, 4) && g[4] === 0xffff && g[5] === 0) return true; // ::ffff:0:0:0/96 IPv4-translated
+    if (g[0] === 0x64 && g[1] === 0xff9b) return true; // 64:ff9b::/96 and 64:ff9b:1::/48 NAT64
+    if (g[0] === 0x100 && zero(1, 4)) return true; // 100::/64 discard
+    if (g[0] === 0x2001 && g[1] < 0x200) return true; // 2001::/23 IETF protocol assignments, incl. Teredo 2001::/32
+    if (g[0] === 0x2001 && g[1] === 0xdb8) return true; // documentation
+    if (g[0] === 0x2002) return isBlockedIp(v4From(g[1], g[2])); // 6to4: the embedded IPv4 decides
+    if (g[0] === 0x3fff && g[1] < 0x1000) return true; // 3fff::/20 documentation
+    if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true; // fe80::/10 link-local, fec0::/10 site-local
+    if ((g[0] & 0xff00) === 0xff00) return true; // multicast
+    return false;
   }
   return true;
 }

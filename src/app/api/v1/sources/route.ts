@@ -1,7 +1,7 @@
 import { after } from "next/server";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/auth";
-import { json, parseBody, Problem, route } from "@/lib/http";
+import { json, MAX_SOURCE_JSON_BYTES, parseBody, Problem, route, SOURCE_TEXT_MAX_CHARS } from "@/lib/http";
 import { captureText } from "@/extraction/capture";
 import { runAndStoreExtraction } from "@/services/extractions";
 import { servAvailable } from "@/services/serv";
@@ -13,7 +13,7 @@ const Body = z
   .object({
     project_id: z.string(),
     url: z.string().url().optional(),
-    text: z.string().min(20).max(200_000).optional(),
+    text: z.string().min(20).max(SOURCE_TEXT_MAX_CHARS).optional(),
     kind: z.enum(["docs", "blog", "governance", "social", "manual", "demo"]).default("docs"),
     extract: z.boolean().default(true),
   })
@@ -21,7 +21,7 @@ const Body = z
 
 export const POST = route(async (req: Request) => {
   await requireAdmin(req);
-  const b = await parseBody(req, Body);
+  const b = await parseBody(req, Body, { maxBytes: MAX_SOURCE_JSON_BYTES });
   const project = await getProjectBySlugOrId(b.project_id);
   if (!project) throw new Problem(404, "Not found", "no such project");
   const source = await addSource({ projectId: project.id, url: b.url ?? null, kind: b.text && !b.url ? "manual" : b.kind });

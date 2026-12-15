@@ -10,5 +10,6 @@ export const GET = route(async (req: Request, ctx: { params: Promise<{ id: strin
   if ((req.headers.get("accept") ?? "").includes("text/html")) return seeOther(`/receipts/${id}`);
   const r = await getReceipt(db(), id);
   if (!r) throw new Problem(404, "Not found", "no such receipt");
-  return json({ receipt: r.body, sha256: r.sha256, signature: r.signature, anchor: await inclusionProof(id) }, { cache: "public, max-age=60" });
+  const anchor = await inclusionProof(id);
+  return json({ receipt: r.body, sha256: r.sha256, signature: r.signature, anchor, anchor_status: anchor ? "anchored" : "not_yet_anchored" }, { cache: "public, max-age=60" });
 });

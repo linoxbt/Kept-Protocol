@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { clientIp, json, parseBody, route } from "@/lib/http";
+import { clientIp, json, limitPeer, parseBody, route } from "@/lib/http";
 import { submitContact } from "@/services/declarations";
 import { requesterHash } from "@/services/ratelimit";
 
@@ -13,6 +13,7 @@ const Body = z.object({
 
 /** Pilot and contact requests (3 per requester per day), read by the Kept team. */
 export const POST = route(async (req: Request) => {
+  await limitPeer(req, "contact", 3, 86_400);
   const b = await parseBody(req, Body);
   return json(await submitContact({ ...b, organisation: b.organisation ?? null, requester: requesterHash(clientIp(req)) }), { status: 201 });
 });

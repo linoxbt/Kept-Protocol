@@ -11,7 +11,7 @@ import { PreviewCheckForm, RefreshWhileRunning, RequestMonitoring } from "@/comp
 import { StatusChip } from "@/components/status";
 import { ago, fmtDate, prettyReason, Skeleton } from "@/components/ui";
 import type { PreviewCheck } from "@/services/preview";
-import { FLAG_HELP, getPublicPreview } from "@/services/previews";
+import { FLAG_HELP, getPublicPreview, hasBlockingFlag } from "@/services/previews";
 
 import type { Metadata } from "next";
 import { hostOf, previewShare } from "@/services/share";
@@ -52,9 +52,6 @@ const METHOD: Record<string, string> = {
 };
 
 const COMPARATOR: Record<string, string> = { lte: "At most", gte: "At least", eq: "Exactly" };
-
-/** Flags that stop a check from running even when a method applies. */
-const BLOCKING = ["MISSING_START_DATE", "MISSING_ADDRESS", "INVALID_ADDRESS", "UNGROUNDED_ADDRESS", "SERV_OUTPUT_INVALID"];
 
 function host(url: string | null): string {
   if (!url) return "Pasted text";
@@ -101,7 +98,7 @@ function missing(d: Draft): string[] {
 function verdict(d: Draft): { label: string; tone: string } {
   const method = d.classification?.method_id ?? "none";
   if (method === "none" || !METHOD[method]) return { label: "Not checkable onchain", tone: "border-line-strong text-muted" };
-  if (missing(d).length || d.flags.some((f) => BLOCKING.includes(f)) || !d.confidence.grounding) return { label: "Needs more detail", tone: "border-atrisk/60 text-atrisk" };
+  if (missing(d).length || hasBlockingFlag(d.flags) || !d.confidence.grounding) return { label: "Needs more detail", tone: "border-atrisk/60 text-atrisk" };
   return { label: "Ready to check", tone: "border-verified/60 text-verified" };
 }
 
@@ -172,7 +169,10 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
     problems: d.problems ?? [],
     confidence: d.confidence ?? { grounding: false, classifier_agreement: false, rules_agreement: false },
   }));
+  // The check shown on each card used only the page's own values; every check, visitors' included, is kept with its provenance.
   const checks = (result?.previews ?? {}) as Record<string, PreviewCheck>;
+  const allChecks = ((result as { preview_checks?: PreviewCheck[] } | null)?.preview_checks ?? []) as PreviewCheck[];
+  const visitorChecks = allChecks.filter((c) => c.inputs === "visitor");
   const checkable = drafts.filter((d) => METHOD[d.classification?.method_id ?? "none"]);
   const ready = drafts.filter((d) => verdict(d).label === "Ready to check");
   const site = host(ex.preview_url);
@@ -231,7 +231,7 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
               [drafts.length, "commitments found"],
               [checkable.length, "checkable onchain"],
               [ready.length, "ready to check"],
-              [Object.keys(checks).length, "chain checks run"],
+              [Math.max(Object.keys(checks).length, allChecks.length), "chain checks run"],
             ].map(([n, l]) => (
               <div key={String(l)} className="bg-bg p-5">
                 <dd className="text-3xl tracking-tight">{n}</dd>
@@ -257,7 +257,13 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
             ) : (
               <div className="space-y-6">
                 {drafts.map((d) => (
-                  <CommitmentCard key={d.index} id={ex.id} d={d} check={checks[String(d.index)]} />
+                  <CommitmentCard
+                    key={d.index}
+                    id={ex.id}
+                    d={d}
+                    check={checks[String(d.index)]}
+                    visitorChecks={visitorChecks.filter((c) => c.draft_index === d.index).slice(-3).reverse()}
+                  />
                 ))}
               </div>
             )}
@@ -307,7 +313,34 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
   );
 }
 
-function CommitmentCard({ id, d, check }: { id: string; d: Draft; check?: PreviewCheck }) {
+/** A chain check whose inputs a visitor supplied: always labelled, with the token it scanned. */
+function VisitorCheck({ c }: { c: PreviewCheck }) {
+  const supplied = Object.entries(c.visitor_supplied ?? {}).filter(([k]) => k !== "token_address");
+  const token = c.token_address ?? (typeof c.visitor_supplied?.token_address === "string" ? c.visitor_supplied.token_address : null);
+  return (
+    <li className="border border-line p-3">
+      <div className="flex flex-wrap items-center gap-2 mb-1">
+        <span className="mono text-[10px] uppercase tracking-[0.12em] border border-atrisk/60 text-atrisk px-2 py-0.5">Run by a visitor</span>
+        <StatusChip status={c.status as Status} final={c.final} />
+        <span className="mono text-xs text-muted">{fmtDate(c.checked_at, true)}</span>
+      </div>
+      <p className="text-xs">
+        Token {token && isAddress(token) ? <Addr address={token} /> : <span className="text-muted">not recorded</span>}
+        {c.visitor_supplied?.token_address ? <span className="text-atrisk"> (supplied by the visitor, not the token the page states)</span> : null}
+      </p>
+      {supplied.length ? (
+        <p className="text-xs text-atrisk mt-1">Visitor-supplied values: {supplied.map(([k, v]) => `${k.replace(/_/g, " ")} ${String(v)}`).join(" · ")}. Not stated on the page.</p>
+      ) : null}
+      <p className="text-xs mt-1">{prettyReason(c.reason)}</p>
+      <p className="mono text-xs text-muted mt-1">
+        {formatUnits(BigInt(c.computed_value), c.decimals)} of {formatUnits(BigInt(c.threshold_base_units), c.decimals)} {c.symbol ?? ""} · as of Base block {c.as_of_block}
+        {c.complete ? "" : " · partial scan"}
+      </p>
+    </li>
+  );
+}
+
+function CommitmentCard({ id, d, check, visitorChecks = [] }: { id: string; d: Draft; check?: PreviewCheck; visitorChecks?: PreviewCheck[] }) {
   const f = d.fields;
   const method = d.classification?.method_id ?? "none";
   const v = verdict(d);
@@ -383,9 +416,12 @@ function CommitmentCard({ id, d, check }: { id: string; d: Draft; check?: Previe
         <div className="border-t border-line pt-4">
           <p className="label mb-2">Chain check · {fmtDate(check.checked_at, true)}</p>
           <p className="text-sm">{prettyReason(check.reason)}</p>
+          {check.token_address && isAddress(check.token_address) ? (
+            <p className="text-xs text-muted mt-1">Token scanned: <Addr address={check.token_address} /> (the token the page states)</p>
+          ) : null}
           {check.visitor_supplied ? (
             <p className="text-xs text-atrisk mt-1">
-              Visitor-supplied values: {Object.entries(check.visitor_supplied).map(([k, v]) => `${k.replace(/_/g, " ")} ${String(v)}`).join(" · ")}. Not stated on the page.
+              Run by a visitor. Visitor-supplied values: {Object.entries(check.visitor_supplied).map(([k, v]) => `${k.replace(/_/g, " ")} ${String(v)}`).join(" · ")}. Not stated on the page.
             </p>
           ) : null}
           <p className="mono text-xs text-muted mt-1">
@@ -416,6 +452,14 @@ function CommitmentCard({ id, d, check }: { id: string; d: Draft; check?: Previe
         <div className="border-t border-line pt-4">
           <p className="text-xs text-muted mb-3">Run an unconfirmed check against finalized Base blocks. It needs the token&apos;s address on Base.</p>
           <PreviewCheckForm id={id} index={d.index} token={f?.token_address && isAddress(f.token_address) ? f.token_address : null} />
+        </div>
+      ) : null}
+
+      {visitorChecks.length ? (
+        <div className="border-t border-line pt-4 mt-4">
+          <p className="label mb-2">Checks run by visitors ({visitorChecks.length === 3 ? "latest 3" : visitorChecks.length})</p>
+          <p className="text-xs text-muted mb-2">These used a token or values a visitor typed in, not only what the page states. They are not the project&apos;s words and do not change this card&apos;s result.</p>
+          <ul className="space-y-2">{visitorChecks.map((c) => <VisitorCheck key={c.checked_at + (c.token_address ?? "")} c={c} />)}</ul>
         </div>
       ) : null}
     </article>

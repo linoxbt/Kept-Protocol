@@ -33,7 +33,7 @@ function useAction() {
 }
 
 function Msg({ msg }: { msg: { ok: boolean; text: string } | null }) {
-  return msg ? <p className={`text-xs ${msg.ok ? "text-verified" : "text-breached"}`}>{msg.text}</p> : null;
+  return msg ? <p className={`text-xs ${msg.ok ? "text-verified" : "text-breached"}`} role={msg.ok ? "status" : "alert"}>{msg.text}</p> : null;
 }
 
 export function NewProjectForm() {
@@ -51,20 +51,20 @@ export function NewProjectForm() {
       }}
     >
       <p className="label">New project</p>
-      <input className="input" placeholder="Name" required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Name</span><input className="input" placeholder="Name" required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></label>
       <div className="flex gap-2">
-        <select className="input" value={f.chain_id} onChange={(e) => setF({ ...f, chain_id: Number(e.target.value) })}>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Chain</span><select className="input" value={f.chain_id} onChange={(e) => setF({ ...f, chain_id: Number(e.target.value) })}>
           <option value={8453}>Base</option>
           <option value={84532}>Base Sepolia</option>
-        </select>
-        <select className="input" value={f.registration_level} onChange={(e) => setF({ ...f, registration_level: e.target.value })}>
+        </select></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Registration</span><select className="input" value={f.registration_level} onChange={(e) => setF({ ...f, registration_level: e.target.value })}>
           <option value="unregistered">unregistered</option>
           <option value="self">self-registered</option>
           <option value="launchpad">launchpad</option>
-        </select>
+        </select></label>
       </div>
-      <input className="input mono text-xs" placeholder="Token address (reads decimals onchain)" value={f.token_address} onChange={(e) => setF({ ...f, token_address: e.target.value })} />
-      <textarea className="input text-sm" placeholder="Description (optional)" value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Token address</span><input className="input mono text-xs" placeholder="Token address (reads decimals onchain)" value={f.token_address} onChange={(e) => setF({ ...f, token_address: e.target.value })} /></label>
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Description</span><textarea className="input text-sm" placeholder="Description (optional)" value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
       <label className="text-xs flex items-center gap-2"><input type="checkbox" checked={f.is_demo} onChange={(e) => setF({ ...f, is_demo: e.target.checked })} /> clearly labelled demo project</label>
       <button className="btn" disabled={a.busy}>{a.busy ? "creating…" : "Create"}</button>
       <Msg msg={a.msg} />
@@ -89,16 +89,16 @@ export function NewSourceForm({ projects }: { projects: { id: string; name: stri
       }}
     >
       <p className="label">Capture a source</p>
-      <select className="input" value={f.project_id} onChange={(e) => setF({ ...f, project_id: e.target.value })}>
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Project</span><select className="input" value={f.project_id} onChange={(e) => setF({ ...f, project_id: e.target.value })}>
         {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-      </select>
+      </select></label>
       <div className="flex gap-2">
-        <input className="input mono text-xs" type="url" placeholder="https://… (or paste text below)" value={f.url} onChange={(e) => setF({ ...f, url: e.target.value })} />
-        <select className="input w-40" value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value })}>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Source URL</span><input className="input mono text-xs" type="url" placeholder="https://… (or paste text below)" value={f.url} onChange={(e) => setF({ ...f, url: e.target.value })} /></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Kind</span><select className="input w-40" value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value })}>
           {["docs", "blog", "governance", "social", "demo"].map((k) => <option key={k}>{k}</option>)}
-        </select>
+        </select></label>
       </div>
-      <textarea className="input mono text-xs h-24" placeholder="…or paste the source text" value={f.text} onChange={(e) => setF({ ...f, text: e.target.value })} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Source text</span><textarea className="input mono text-xs h-24" placeholder="…or paste the source text" value={f.text} onChange={(e) => setF({ ...f, text: e.target.value })} /></label>
       <button className="btn" disabled={a.busy || !f.project_id}>{a.busy ? "capturing + extracting…" : "Capture and extract"}</button>
       <Msg msg={a.msg} />
     </form>
@@ -111,9 +111,9 @@ export function DemoPageForm({ slug, title, body }: { slug: string; title: strin
   return (
     <form className="panel p-4 space-y-2" onSubmit={(e) => { e.preventDefault(); void a.run(async () => { await post(`/api/v1/demo-pages/${f.slug}`, { title: f.title, body: f.body }, "PUT"); return "saved; re-capture its source to detect the change"; }); }}>
       <p className="label">Demo page /demo/{f.slug || "…"}</p>
-      {!slug ? <input className="input mono text-xs" placeholder="slug" value={f.slug} onChange={(e) => setF({ ...f, slug: e.target.value })} /> : null}
-      <input className="input" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} placeholder="Title" />
-      <textarea className="input text-sm h-40" value={f.body} onChange={(e) => setF({ ...f, body: e.target.value })} />
+      {!slug ? <label className="block min-w-0 flex-1"><span className="label block mb-1">Slug</span><input className="input mono text-xs" placeholder="slug" value={f.slug} onChange={(e) => setF({ ...f, slug: e.target.value })} /></label> : null}
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Title</span><input className="input" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} placeholder="Title" /></label>
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Page body</span><textarea className="input text-sm h-40" value={f.body} onChange={(e) => setF({ ...f, body: e.target.value })} /></label>
       <button className="btn" disabled={a.busy}>Save page</button>
       <Msg msg={a.msg} />
     </form>
@@ -143,7 +143,7 @@ export function WebhookForm() {
   return (
     <form className="panel p-4 space-y-2" onSubmit={(e) => { e.preventDefault(); void a.run(async () => { const r = await post("/api/v1/webhooks", { url, events: ["commitment.status_changed", "commitment.condition_failed", "commitment.satisfied", "commitment.deadline_approaching", "commitment.version_created", "commitment.disputed", "source.changed", "transfer.detected"] }); return `secret (shown once): ${r.secret}`; }); }}>
       <p className="label">Webhook</p>
-      <input className="input mono text-xs" type="url" required placeholder="https://hooks.example.com/kept" value={url} onChange={(e) => setUrl(e.target.value)} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Webhook URL</span><input className="input mono text-xs" type="url" required placeholder="https://hooks.example.com/kept" value={url} onChange={(e) => setUrl(e.target.value)} /></label>
       <button className="btn" disabled={a.busy}>Register</button>
       <Msg msg={a.msg} />
     </form>
@@ -229,43 +229,43 @@ export function ManualDraftForm({ snapshots, commitments }: { snapshots: { id: s
     >
       <p className="label">Manual draft</p>
       <div className="grid sm:grid-cols-2 gap-2">
-        <select className="input" aria-label="Snapshot" value={f.snapshot} onChange={set("snapshot")}>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Snapshot</span><select className="input" value={f.snapshot} onChange={set("snapshot")}>
           {snapshots.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-        </select>
-        <select className="input" aria-label="Proposes a new version of" value={f.target} onChange={set("target")}>
+        </select></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Proposes</span><select className="input" value={f.target} onChange={set("target")}>
           <option value="">new commitment</option>
           {commitments.map((c) => <option key={c.id} value={c.id}>new version of {c.label}</option>)}
-        </select>
+        </select></label>
       </div>
-      <textarea className="input text-sm" required placeholder="Exact quote from the snapshot" value={f.quote} onChange={set("quote")} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Quote</span><textarea className="input text-sm" required placeholder="Exact quote from the snapshot" value={f.quote} onChange={set("quote")} /></label>
       <div className="grid sm:grid-cols-3 gap-2">
-        <select className="input" aria-label="Category" value={f.category} onChange={set("category")}>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Category</span><select className="input" value={f.category} onChange={set("category")}>
           {["token_lock", "vesting", "burn", "treasury", "governance", "fee_distribution", "other"].map((c) => <option key={c}>{c}</option>)}
-        </select>
-        <input className="input mono text-xs" placeholder="token symbol" value={f.token_symbol} onChange={set("token_symbol")} />
-        <input className="input mono text-xs" placeholder="token address 0x…" value={f.token_address} onChange={set("token_address")} />
+        </select></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Token symbol</span><input className="input mono text-xs" placeholder="token symbol" value={f.token_symbol} onChange={set("token_symbol")} /></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Token address</span><input className="input mono text-xs" placeholder="token address 0x…" value={f.token_address} onChange={set("token_address")} /></label>
       </div>
-      <textarea className="input mono text-xs" placeholder={"subjects, one per line: 0xADDRESS role label\n(role: holder, vesting, treasury, executor, collector)"} value={f.subjects} onChange={set("subjects")} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Subjects</span><textarea className="input mono text-xs" placeholder={"subjects, one per line: 0xADDRESS role label\n(role: holder, vesting, treasury, executor, collector)"} value={f.subjects} onChange={set("subjects")} /></label>
       <div className="grid sm:grid-cols-3 gap-2">
-        <select className="input" aria-label="Comparator" value={f.comparator} onChange={set("comparator")}>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Comparator</span><select className="input" value={f.comparator} onChange={set("comparator")}>
           <option value="lte">at most (lte)</option>
           <option value="gte">at least (gte)</option>
           <option value="eq">exactly (eq)</option>
-        </select>
-        <input className="input mono text-xs" placeholder="amount" value={f.amount} onChange={set("amount")} />
-        <select className="input" aria-label="Amount unit" value={f.amount_unit} onChange={set("amount_unit")}>
+        </select></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Amount</span><input className="input mono text-xs" placeholder="amount" value={f.amount} onChange={set("amount")} /></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Amount unit</span><select className="input" value={f.amount_unit} onChange={set("amount_unit")}>
           {["tokens", "percent_of_supply", "percent_of_allocation", "usd"].map((u) => <option key={u}>{u}</option>)}
-        </select>
+        </select></label>
       </div>
       <div className="grid sm:grid-cols-4 gap-2">
-        <input className="input mono text-xs" placeholder="start YYYY-MM-DD" value={f.window_start} onChange={set("window_start")} />
-        <input className="input mono text-xs" placeholder="end YYYY-MM-DD" value={f.window_end} onChange={set("window_end")} />
-        <input className="input mono text-xs" placeholder="duration months" value={f.duration_months} onChange={set("duration_months")} />
-        <input className="input mono text-xs" placeholder="cliff months" value={f.cliff_months} onChange={set("cliff_months")} />
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Start</span><input className="input mono text-xs" placeholder="start YYYY-MM-DD" value={f.window_start} onChange={set("window_start")} /></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">End</span><input className="input mono text-xs" placeholder="end YYYY-MM-DD" value={f.window_end} onChange={set("window_end")} /></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Duration (months)</span><input className="input mono text-xs" placeholder="duration months" value={f.duration_months} onChange={set("duration_months")} /></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Cliff (months)</span><input className="input mono text-xs" placeholder="cliff months" value={f.cliff_months} onChange={set("cliff_months")} /></label>
       </div>
       <div className="grid sm:grid-cols-2 gap-2">
-        <input className="input mono text-xs" placeholder="vesting contract (vesting only)" value={f.vesting_contract} onChange={set("vesting_contract")} />
-        <input className="input text-xs" placeholder="responsible entity" value={f.responsible_entity} onChange={set("responsible_entity")} />
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Vesting contract</span><input className="input mono text-xs" placeholder="vesting contract (vesting only)" value={f.vesting_contract} onChange={set("vesting_contract")} /></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Responsible entity</span><input className="input text-xs" placeholder="responsible entity" value={f.responsible_entity} onChange={set("responsible_entity")} /></label>
       </div>
       <button className="btn" disabled={a.busy || !f.quote.trim()}>{a.busy ? "checking…" : "Create draft for review"}</button>
       <Msg msg={a.msg} />
@@ -321,17 +321,17 @@ export function ConfirmDraftForm({ extractionId, draft, targetCommitmentId }: { 
       }}
     >
       <div className="grid sm:grid-cols-2 gap-2">
-        <select className="input mono text-xs" value={method} onChange={(e) => setMethod(e.target.value)}>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Method</span><select className="input mono text-xs" value={method} onChange={(e) => setMethod(e.target.value)}>
           {["erc20_outflow_v1", "vesting_schedule_v1", "burn_v1"].map((m) => <option key={m}>{m}</option>)}
-        </select>
-        <input className="input mono text-xs" placeholder="token address" value={token} onChange={(e) => setToken(e.target.value)} />
+        </select></label>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Token address</span><input className="input mono text-xs" placeholder="token address" value={token} onChange={(e) => setToken(e.target.value)} /></label>
       </div>
       {draft.subjects.map((s) => (
-        <input key={s} className="input text-xs" placeholder={`reviewer evidence for ${s.slice(0, 10)}… (optional; a public link proving who controls it)`} value={evidence[s] ?? ""} onChange={(e) => setEvidence({ ...evidence, [s]: e.target.value })} />
+        <label key={s} className="block min-w-0"><span className="label block mb-1">{`Reviewer evidence for ${s.slice(0, 10)}…`}</span><input className="input text-xs" placeholder={`reviewer evidence for ${s.slice(0, 10)}… (optional; a public link proving who controls it)`} value={evidence[s] ?? ""} onChange={(e) => setEvidence({ ...evidence, [s]: e.target.value })} /></label>
       ))}
-      <input className="input mono text-xs" placeholder="internal addresses of the same entity (comma separated, optional)" value={internal} onChange={(e) => setInternal(e.target.value)} />
-      <textarea className="input mono text-xs h-16" placeholder='grounded edits as JSON, e.g. {"window_start":"2026-03-01"} (must appear in the source)' value={edits} onChange={(e) => setEdits(e.target.value)} />
-      {targetCommitmentId ? <input className="input text-xs" placeholder="stated change reason (if the project gave one)" value={reason} onChange={(e) => setReason(e.target.value)} /> : null}
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Internal addresses</span><input className="input mono text-xs" placeholder="internal addresses of the same entity (comma separated, optional)" value={internal} onChange={(e) => setInternal(e.target.value)} /></label>
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Grounded edits (JSON)</span><textarea className="input mono text-xs h-16" placeholder='grounded edits as JSON, e.g. {"window_start":"2026-03-01"} (must appear in the source)' value={edits} onChange={(e) => setEdits(e.target.value)} /></label>
+      {targetCommitmentId ? <label className="block min-w-0 flex-1"><span className="label block mb-1">Change reason</span><input className="input text-xs" placeholder="stated change reason (if the project gave one)" value={reason} onChange={(e) => setReason(e.target.value)} /></label> : null}
       <button className="btn" disabled={a.busy}>{a.busy ? "confirming + first check…" : targetCommitmentId ? "Confirm as new version" : "Confirm and start monitoring"}</button>
       <Msg msg={a.msg} />
     </form>
@@ -361,14 +361,14 @@ export function PromoteRequestForm({ id, projects, suggestedName, suggestedToken
         }}
       >
         <p className="label">Promote to monitoring</p>
-        <select className="input text-sm" value={slug} onChange={(e) => setSlug(e.target.value)}>
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Project</span><select className="input text-sm" value={slug} onChange={(e) => setSlug(e.target.value)}>
           <option value="">New project…</option>
           {projects.map((p) => <option key={p.slug} value={p.slug}>{p.name}</option>)}
-        </select>
+        </select></label>
         {slug ? null : (
           <>
-            <input className="input text-sm" placeholder="Project name" required value={name} onChange={(e) => setName(e.target.value)} />
-            <input className="input mono text-xs" placeholder="Token address on Base (optional)" value={token} onChange={(e) => setToken(e.target.value)} />
+            <label className="block min-w-0 flex-1"><span className="label block mb-1">Project name</span><input className="input text-sm" placeholder="Project name" required value={name} onChange={(e) => setName(e.target.value)} /></label>
+            <label className="block min-w-0 flex-1"><span className="label block mb-1">Token address</span><input className="input mono text-xs" placeholder="Token address on Base (optional)" value={token} onChange={(e) => setToken(e.target.value)} /></label>
           </>
         )}
         <button className="btn" disabled={a.busy}>{a.busy ? "capturing…" : "Capture source and extract"}</button>
@@ -384,7 +384,7 @@ export function PromoteRequestForm({ id, projects, suggestedName, suggestedToken
         }}
       >
         <p className="label">Decline</p>
-        <textarea className="input text-sm h-24" placeholder="Reason (kept on the record)" minLength={5} required value={reason} onChange={(e) => setReason(e.target.value)} />
+        <label className="block min-w-0 flex-1"><span className="label block mb-1">Reason</span><textarea className="input text-sm h-24" placeholder="Reason (kept on the record)" minLength={5} required value={reason} onChange={(e) => setReason(e.target.value)} /></label>
         <button className="btn btn-quiet" disabled={a.busy}>Decline</button>
       </form>
       <div className="md:col-span-2"><Msg msg={a.msg} /></div>
@@ -407,7 +407,7 @@ export function RejectDraftForm({ extractionId, index }: { extractionId: string;
         });
       }}
     >
-      <input className="input text-xs" placeholder="Reason for not confirming (min. 5 characters)" minLength={5} required value={reason} onChange={(e) => setReason(e.target.value)} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Reason</span><input className="input text-xs" placeholder="Reason for not confirming (min. 5 characters)" minLength={5} required value={reason} onChange={(e) => setReason(e.target.value)} /></label>
       <button className="btn btn-quiet whitespace-nowrap text-xs" disabled={a.busy}>Reject draft</button>
       <Msg msg={a.msg} />
     </form>
@@ -420,7 +420,7 @@ export function DeclarationDecision({ id }: { id: string }) {
   const [note, setNote] = useState("");
   return (
     <div className="flex flex-col sm:flex-row gap-2 mt-2">
-      <input className="input text-xs" placeholder="Note (what you checked)" value={note} onChange={(e) => setNote(e.target.value)} />
+      <label className="block min-w-0 flex-1"><span className="label block mb-1">Note</span><input className="input text-xs" placeholder="Note (what you checked)" value={note} onChange={(e) => setNote(e.target.value)} /></label>
       <button className="btn text-xs" disabled={a.busy || note.length < 3} onClick={() => void a.run(async () => { await post(`/api/v1/declarations/${id}`, { action: "accept", note }); return "accepted"; })}>Accept</button>
       <button className="btn btn-quiet text-xs" disabled={a.busy || note.length < 3} onClick={() => void a.run(async () => { await post(`/api/v1/declarations/${id}`, { action: "reject", note }); return "rejected"; })}>Reject</button>
       <Msg msg={a.msg} />

@@ -5,15 +5,19 @@
  * public to read.
  *
  * Brute force: every failed credential check counts against the caller's IP (10 per 15 min) and a
- * global budget (60 per 15 min). Both are checked BEFORE the scrypt comparison, so guessing is
- * slow and cannot be used to burn CPU. Sessions carry an epoch; signing out bumps it and revokes
- * every outstanding session.
+ * deployment-wide budget (300 per 15 min). Both are checked BEFORE the scrypt comparison, so
+ * guessing is slow and cannot be used to burn CPU. Once the deployment-wide budget is spent, an
+ * address with almost no failures of its own may still try, after a delay that grows with the
+ * overage, so a distributed attack slows sign-in for everyone but cannot lock the owner out.
+ * KEPT_ADMIN_KEY, when set, is a break-glass credential honoured even while every limit is hit.
+ * Sessions carry an epoch; signing out bumps it and revokes every outstanding session. If the
+ * epoch cannot be read, sessions are refused (fail closed).
  */
 import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { db } from "@/db/client";
 import { hit, unhit } from "@/services/ratelimit";
 import { env } from "./env";
-import { clientIp, Problem } from "./http";
+import { assertSameSite, clientIp, peerIdentity, PEER_LIMIT_FACTOR, Problem } from "./http";
 import { openValue, verifyPassword } from "./secrets";
 
 export const SESSION_COOKIE = "kept_session";
@@ -21,9 +25,19 @@ const SESSION_TTL_S = 12 * 3600;
 const DEV_ADMIN_KEY = "dev-admin-key-change-me-0000000000";
 const FAIL_WINDOW_S = 900;
 const FAIL_PER_IP = 10;
-// Deployment-wide ceiling on failed sign-ins. High enough that a handful of addresses cannot lock
-// the owner out; a 12+ character password is far out of reach at this rate. Sessions are unaffected.
+// Deployment-wide ceiling on failed sign-ins; a 12+ character password is far out of reach at this
+// rate. Past it, sign-in is slowed rather than closed (see verifyCredential). Sessions are unaffected.
 const FAIL_GLOBAL = 300;
+/** Past the deployment-wide budget, an address with at most this many failures may still try. */
+const FAIL_PER_IP_UNDER_PRESSURE = 3;
+const PRESSURE_DELAY_MAX_MS = 10_000;
+
+/** Delay before a sign-in attempt once the deployment-wide budget is spent: 1 s, doubling every 100 failures over it, at most 10 s. */
+export function pressureDelayMs(globalFailures: number): number {
+  const over = globalFailures - FAIL_GLOBAL;
+  if (over <= 0) return 0;
+  return Math.min(PRESSURE_DELAY_MAX_MS, 1000 * 2 ** Math.floor((over - 1) / 100));
+}
 
 function devMode(): boolean {
   return env().NODE_ENV !== "production" || process.env.KEPT_ALLOW_DEV_KEYS === "1";
@@ -75,27 +89,48 @@ async function checkAdminKey(candidate: string): Promise<boolean> {
  * Checks a credential with brute-force protection. Each attempt takes a unit from the per-IP and
  * deployment-wide counters BEFORE the password is checked (an atomic increment, so a burst of
  * parallel guesses cannot all slip past a read-then-check), and a successful attempt gives it back.
- * Throws 429 once the caller or the deployment has used up its budget.
+ * While the client IP comes from an unproven edge header, the connecting address is counted too
+ * (PEER_LIMIT_FACTOR times the per-IP budget), so a spoofed header cannot mint fresh addresses.
+ * Throws 429 once the caller has used up its budget. When only the deployment-wide budget is
+ * spent, a caller with few failures of its own may still try after a growing delay.
  */
 export async function verifyCredential(req: Request, candidate: string): Promise<boolean> {
   const ip = clientIp(req);
-  const mineKey = `authfail:${ip}`;
-  const [mine, all] = await Promise.all([hit(mineKey, FAIL_PER_IP, FAIL_WINDOW_S), hit("authfail:*", FAIL_GLOBAL, FAIL_WINDOW_S)]);
-  if (!mine.allowed || !all.allowed) {
-    // A burst of parallel requests with the correct API key holds units only transiently; the key is
-    // checked in constant time without scrypt, so honour it rather than refusing a valid caller.
-    const key = env().KEPT_ADMIN_KEY;
-    if (key && candidate && safeEqual(candidate, key)) {
-      await Promise.all([unhit(mineKey, FAIL_WINDOW_S), unhit("authfail:*", FAIL_WINDOW_S)]);
-      return true;
-    }
-    const reset = (mine.allowed ? all : mine).resetAt;
-    throw new Problem(429, "Too many requests", "too many failed sign-in attempts; try again later", {
+  const peer = peerIdentity(req);
+  const keys = [`authfail:${ip}`, "authfail:*", ...(peer ? [`authfail:peer:${peer}`] : [])];
+  const [mine, all, viaPeer] = await Promise.all([
+    hit(keys[0], FAIL_PER_IP, FAIL_WINDOW_S),
+    hit(keys[1], FAIL_GLOBAL, FAIL_WINDOW_S),
+    peer ? hit(keys[2], FAIL_PER_IP * PEER_LIMIT_FACTOR, FAIL_WINDOW_S) : Promise.resolve(null),
+  ]);
+  const giveBack = () => Promise.all(keys.map((k) => unhit(k, FAIL_WINDOW_S)));
+  // Break-glass: the API key is checked in constant time without scrypt, so honour it even when
+  // every budget is spent (a burst of parallel requests with it holds units only transiently).
+  const key = env().KEPT_ADMIN_KEY;
+  const breakGlass = !!key && !!candidate && safeEqual(candidate, key);
+  const refuse = (reset: Date) =>
+    new Problem(429, "Too many requests", "too many failed sign-in attempts; try again later", {
       "retry-after": String(Math.max(1, Math.ceil((reset.getTime() - Date.now()) / 1000))),
     });
+  if (!mine.allowed || (viaPeer && !viaPeer.allowed)) {
+    if (breakGlass) {
+      await giveBack();
+      return true;
+    }
+    throw refuse(!mine.allowed ? mine.resetAt : viaPeer!.resetAt);
+  }
+  if (!all.allowed) {
+    if (breakGlass) {
+      await giveBack();
+      return true;
+    }
+    // The deployment is under a distributed attack. An address that has barely failed (the owner)
+    // may still try, slowed down; everyone else waits for the window.
+    if (mine.count > FAIL_PER_IP_UNDER_PRESSURE) throw refuse(mine.resetAt);
+    await new Promise((r) => setTimeout(r, pressureDelayMs(all.count)));
   }
   if (await checkAdminKey(candidate)) {
-    await Promise.all([unhit(mineKey, FAIL_WINDOW_S), unhit("authfail:*", FAIL_WINDOW_S)]);
+    await giveBack();
     return true;
   }
   // Uniform delay so a failure costs the guesser time, not the server CPU.
@@ -105,25 +140,36 @@ export async function verifyCredential(req: Request, candidate: string): Promise
 
 let epochCache: { value: number; at: number } | null = null;
 
-async function sessionEpoch(): Promise<number> {
+/**
+ * The current session epoch, or null when it cannot be read. A missing row is epoch 0; a database
+ * or decryption error is not, because treating it as 0 would revalidate sessions revoked since.
+ */
+async function sessionEpoch(): Promise<number | null> {
   if (epochCache && Date.now() - epochCache.at < 5_000) return epochCache.value;
-  let value = 0;
   try {
     const [r] = await db()<{ value: string }[]>`select value from kept_secrets where name = 'SESSION_EPOCH'`;
-    value = Number(r ? openValue(r.value) : 0) || 0;
-  } catch {
-    value = 0;
+    const value = Number(r ? openValue(r.value) : 0);
+    if (!Number.isFinite(value)) return null;
+    epochCache = { value, at: Date.now() };
+    return value;
+  } catch (e) {
+    console.error("[kept] session epoch unavailable; refusing sessions", e);
+    return null;
   }
-  epochCache = { value, at: Date.now() };
-  return value;
 }
 
 /** Revokes every outstanding admin session. */
 export async function revokeSessions(): Promise<void> {
   epochCache = null;
-  const next = String((await sessionEpoch()) + 1);
-  await db()`insert into kept_secrets (name, value) values ('SESSION_EPOCH', ${next})
+  const epoch = await sessionEpoch();
+  if (epoch === null) throw new Problem(503, "Service unavailable", "the session store could not be read; try again");
+  await db()`insert into kept_secrets (name, value) values ('SESSION_EPOCH', ${String(epoch + 1)})
              on conflict (name) do update set value = excluded.value`;
+  epochCache = null;
+}
+
+/** Test hook: forget the cached epoch. */
+export function resetSessionEpochCache(): void {
   epochCache = null;
 }
 
@@ -133,7 +179,9 @@ function mac(epoch: number, exp: number): string {
 
 export async function createSession(now = Math.floor(Date.now() / 1000)): Promise<{ value: string; maxAge: number }> {
   const exp = now + SESSION_TTL_S;
-  return { value: `${exp}.${mac(await sessionEpoch(), exp)}`, maxAge: SESSION_TTL_S };
+  const epoch = await sessionEpoch();
+  if (epoch === null) throw new Problem(503, "Service unavailable", "the session store could not be read; try again");
+  return { value: `${exp}.${mac(epoch, exp)}`, maxAge: SESSION_TTL_S };
 }
 
 export async function validSession(value: string | undefined | null, now = Math.floor(Date.now() / 1000)): Promise<boolean> {
@@ -141,7 +189,9 @@ export async function validSession(value: string | undefined | null, now = Math.
   const [expStr, given] = value.split(".");
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < now || !given) return false;
-  return safeEqual(given, mac(await sessionEpoch(), exp));
+  const epoch = await sessionEpoch();
+  if (epoch === null) return false;
+  return safeEqual(given, mac(epoch, exp));
 }
 
 export function sessionCookieHeader(value: string, maxAge: number): string {
@@ -165,7 +215,11 @@ export function cookieValue(req: Request, name: string): string | null {
 }
 
 export async function isAdminRequest(req: Request): Promise<boolean> {
-  if (await validSession(cookieValue(req, SESSION_COOKIE))) return true;
+  if (await validSession(cookieValue(req, SESSION_COOKIE))) {
+    // A session cookie rides along on any request the browser makes; writes must come from Kept's own pages.
+    if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) assertSameSite(req);
+    return true;
+  }
   const auth = req.headers.get("authorization");
   if (!auth?.startsWith("Bearer ")) return false;
   return verifyCredential(req, auth.slice(7).trim());

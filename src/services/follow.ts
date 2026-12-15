@@ -2,14 +2,15 @@
  * Follow a commitment: a signed webhook that receives that commitment's events only. To stop Kept
  * being used to send requests to endpoints the requester does not control, a follow starts
  * inactive and Kept POSTs a one-time code to the endpoint; the follower submits it back to
- * activate. A manage token (shown once; only its hash is stored) stops the follow.
+ * activate. A manage token (shown once; only its hash is stored) stops the follow, and can ask
+ * for a new code while the follow is unverified (for example after fixing the endpoint).
  */
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { fetch as undiciFetch } from "undici";
 import { db, type Sql } from "@/db/client";
 import { checkUrl, safeDispatcher } from "@/extraction/capture";
 import { newId } from "@/lib/ids";
-import { sealValue } from "@/lib/secrets";
+import { openValue, sealValue } from "@/lib/secrets";
 import { RateLimited } from "./preview";
 import { hit } from "./ratelimit";
 import { Invalid, NotFound } from "./sources";
@@ -44,25 +45,43 @@ export async function startFollow(input: { commitmentId: string; url: string; re
   const code = String(randomInt(100000, 999999));
   await sql`insert into webhooks (id, url, secret, events, commitment_id, follower, active, manage_token_hash, verify_code_hash)
             values (${id}, ${input.url}, ${sealValue(secret)}, ${FOLLOW_EVENTS}, ${input.commitmentId}, true, false, ${sha(manageToken)}, ${sha(code)})`;
-  // Send the code to the endpoint itself: only someone who can read what it receives can activate.
-  const body = JSON.stringify({ id: `evt_verify_${id}`, type: "kept.follow.verify", created_at: new Date().toISOString(), data: { follow_id: id, commitment_id: input.commitmentId, code } });
-  let delivered = false;
-  let error: string | null = null;
+  const sent = await sendVerifyCode({ id, url: input.url, secret, commitmentId: input.commitmentId, code });
+  return { id, secret, manage_token: manageToken, verification_sent: sent.delivered, error: sent.error };
+}
+
+/** Sends the one-time code to the endpoint itself: only someone who can read what it receives can activate. */
+async function sendVerifyCode(f: { id: string; url: string; secret: string; commitmentId: string | null; code: string; resend?: boolean }): Promise<{ delivered: boolean; error: string | null }> {
+  const body = JSON.stringify({ id: f.resend ? `evt_verify_${f.id}_${Date.now()}` : `evt_verify_${f.id}`, type: "kept.follow.verify", created_at: new Date().toISOString(), data: { follow_id: f.id, commitment_id: f.commitmentId, code: f.code } });
   try {
-    const res = await undiciFetch(input.url, {
+    checkUrl(f.url);
+    const res = await undiciFetch(f.url, {
       method: "POST",
-      headers: { "content-type": "application/json", "kept-webhook-signature": signWebhook(secret, body), "user-agent": "Kept-Webhooks/1.0" },
+      headers: { "content-type": "application/json", "kept-webhook-signature": signWebhook(f.secret, body), "user-agent": "Kept-Webhooks/1.0" },
       body,
       redirect: "manual",
       dispatcher: safeDispatcher,
       signal: AbortSignal.timeout(10_000),
     });
-    delivered = res.ok;
-    if (!res.ok) error = `the endpoint answered HTTP ${res.status}`;
+    return res.ok ? { delivered: true, error: null } : { delivered: false, error: `the endpoint answered HTTP ${res.status}` };
   } catch (e) {
-    error = e instanceof Error ? e.message : String(e);
+    return { delivered: false, error: e instanceof Error ? e.message : String(e) };
   }
-  return { id, secret, manage_token: manageToken, verification_sent: delivered, error };
+}
+
+/**
+ * Sends a fresh code to a follow that is not verified yet (the first one was not delivered, or was
+ * lost). The old code stops working. Needs the manage token; at most 5 per follow per hour.
+ */
+export async function resendFollowCode(input: { id: string; token: string }, sql: Sql = db()) {
+  const w = await loadFollow(input.id, input.token, sql);
+  if (w.verified_at) throw new Invalid("this follow is already verified");
+  const limit = await hit(`follow-resend:${w.id}`, 5, 3600, sql);
+  if (!limit.allowed) throw new RateLimited(limit.resetAt, "too many codes sent for this follow; try again later");
+  const [row] = await sql<{ secret: string }[]>`select secret from webhooks where id = ${w.id}`;
+  const code = String(randomInt(100000, 999999));
+  await sql`update webhooks set verify_code_hash = ${sha(code)} where id = ${w.id}`;
+  const sent = await sendVerifyCode({ id: w.id, url: w.url, secret: openValue(row.secret), commitmentId: w.commitment_id, code, resend: true });
+  return { id: w.id, verification_sent: sent.delivered, error: sent.error };
 }
 
 async function loadFollow(id: string, token: string, sql: Sql) {

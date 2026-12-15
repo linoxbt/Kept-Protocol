@@ -5,7 +5,11 @@
  *  - every subject is `unconfirmed`, so the worst status a preview can show is At risk;
  *  - previews of public URLs are listed on /previews for 30 days (noindex); pasted text is reachable
  *    only through its own link and expires after 24 hours;
- *  - per-requester hourly limit and the shared daily SERV budget.
+ *  - per-requester hourly limit, a deployment-wide hourly cap (TRYIT_GLOBAL_PER_HOUR) and the shared
+ *    daily SERV budget, all checked BEFORE the source is fetched, so no URL is captured once the
+ *    budget is gone;
+ *  - a chain check run with values the page does not state (another token, a supplied wallet or
+ *    date) is kept as a visitor check with its provenance and never replaces the page's own check.
  */
 import { db, type Sql } from "@/db/client";
 import { captureText, fetchSource } from "@/extraction/capture";
@@ -18,15 +22,30 @@ import {
   type ExtractionRow,
 } from "./extractions";
 import { hit } from "./ratelimit";
+import { assertBudget, servAvailable } from "./serv";
+import { ServError } from "@/serv/client";
 import { Invalid } from "./sources";
 import { evaluate } from "./verify";
 
 export const PREVIEW_SCAN_BLOCKS = 600_000n;
 
 export class RateLimited extends Error {
-  constructor(readonly resetAt: Date) {
-    super("too many previews from this address; try again later");
+  constructor(
+    readonly resetAt: Date,
+    message = "too many previews from this address; try again later",
+  ) {
+    super(message);
   }
+}
+
+/** Default deployment-wide cap on anonymous previews per hour. */
+export const TRYIT_GLOBAL_PER_HOUR_DEFAULT = 60;
+
+/** TRYIT_GLOBAL_PER_HOUR: a positive integer; unset, empty or invalid means the default. */
+export function tryitGlobalPerHour(): number {
+  const raw = process.env.TRYIT_GLOBAL_PER_HOUR?.trim();
+  const n = raw ? Number(raw) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : TRYIT_GLOBAL_PER_HOUR_DEFAULT;
 }
 
 export async function startPreview(
@@ -41,6 +60,12 @@ export async function startPreview(
     sql,
   );
   if (!limit.allowed) throw new RateLimited(limit.resetAt);
+  // One actor rotating addresses (an IPv6 /48 holds 65k /64s) is still capped deployment-wide.
+  const global = await hit("tryit:*", tryitGlobalPerHour(), 3600, sql);
+  if (!global.allowed) throw new RateLimited(global.resetAt, "previews are busy right now; try again later");
+  // Refuse before capture: fetching a page (up to 10 MB, several hops) is wasted once SERV is off or the budget is gone.
+  if (!servAvailable()) throw new ServError("SERV is not configured (SERV_API_KEY); new extractions are paused, monitoring is unaffected", "not_configured");
+  await assertBudget(sql);
   const cap = input.url
     ? await fetchSource(input.url)
     : input.text
@@ -77,9 +102,25 @@ export interface PreviewCheck {
   as_of_block: string;
   complete: boolean;
   checked_at: string;
-  /** Values the visitor supplied because the page did not state them. */
+  /** Values the visitor supplied because the page did not state them (including a token other than the page's). */
   visitor_supplied?: Record<string, unknown>;
+  /** Provenance, on checks run since the visitor-token fix: the draft, the token scanned and who supplied the inputs. */
+  draft_index?: number;
+  token_address?: string;
+  /** "page": every input came from the page. "visitor": a visitor supplied at least one value. */
+  inputs?: "page" | "visitor";
+  run_by?: "visitor";
 }
+
+/** True when a check's token is not the one the page states (or the page states none). */
+export function isVisitorToken(pageToken: string | null | undefined, given: string | null | undefined): boolean {
+  const g = given?.trim().toLowerCase();
+  if (!g) return false;
+  return !pageToken || pageToken.trim().toLowerCase() !== g;
+}
+
+/** Visitor checks kept per preview (oldest dropped first). */
+export const MAX_VISITOR_CHECKS = 50;
 
 /** Gaps a visitor may fill for an unconfirmed check. Everything else must come from the page. */
 export interface SuppliedValues {
@@ -121,6 +162,9 @@ export async function preparePreviewCheck(
   const ex = await getExtraction(input.extractionId, sql);
   if (!ex?.preview) throw new Invalid("not a preview");
   const supplied = Object.fromEntries(Object.entries(input.supplied ?? {}).filter(([, v]) => v !== null && v !== undefined && v !== "")) as SuppliedValues;
+  // A token other than the one the page states (or any token when the page states none) is the
+  // visitor's, not the project's: it is labelled, and the check never replaces the page's own.
+  const visitorToken = isVisitorToken(ex.result?.drafts[input.draftIndex]?.fields?.token_address ?? null, input.tokenAddress);
   let edits: Record<string, unknown> | undefined;
   if (Object.keys(supplied).length) {
     const draft = ex.result?.drafts[input.draftIndex];
@@ -152,6 +196,8 @@ export async function preparePreviewCheck(
       budgetBlocks: PREVIEW_SCAN_BLOCKS,
       confirm: false,
     });
+    const provenance: Record<string, unknown> = { ...supplied, ...(visitorToken ? { token_address: spec.token.address } : {}) };
+    const byVisitor = Object.keys(provenance).length > 0;
     const out: PreviewCheck = {
       label: "Unconfirmed preview",
       status: decision.status,
@@ -167,12 +213,34 @@ export async function preparePreviewCheck(
       as_of_block: collected.evidence.finalizedBlock.toString(),
       complete: collected.complete,
       checked_at: new Date().toISOString(),
-      ...(Object.keys(supplied).length ? { visitor_supplied: supplied as Record<string, unknown> } : {}),
+      draft_index: input.draftIndex,
+      token_address: spec.token.address,
+      inputs: byVisitor ? "visitor" : "page",
+      run_by: "visitor",
+      ...(byVisitor ? { visitor_supplied: provenance } : {}),
     };
-    await sql`update extractions set result = jsonb_set(coalesce(result, '{}'::jsonb), ${sql.array(["previews", String(input.draftIndex)])}::text[], ${sql.json(out as never)}, true)
-            where id = ${input.extractionId}`;
+    await storePreviewCheck(input.extractionId, out, sql);
     return out;
   };
+}
+
+/**
+ * Keeps a check with its provenance. Every check is appended to result.preview_checks (the last
+ * MAX_VISITOR_CHECKS); only a check whose every input came from the page becomes the draft's
+ * shown result (result.previews[i]), so a visitor's token or values never overwrite it.
+ */
+export async function storePreviewCheck(extractionId: string, out: PreviewCheck, sql: Sql = db()): Promise<void> {
+  const entry = sql.json(out as never);
+  // jsonb_set never creates a missing parent, so the objects are merged explicitly (before this,
+  // a first check on a preview without a "previews" key was silently not stored).
+  await sql`update extractions set result = coalesce(result, '{}'::jsonb)
+              || jsonb_build_object('preview_checks',
+                   (case when jsonb_array_length(coalesce(result->'preview_checks', '[]'::jsonb)) >= ${MAX_VISITOR_CHECKS}
+                         then coalesce(result->'preview_checks', '[]'::jsonb) - 0 else coalesce(result->'preview_checks', '[]'::jsonb) end)
+                   || jsonb_build_array(${entry}::jsonb))
+              || (case when ${out.inputs === "page"} then jsonb_build_object('previews', coalesce(result->'previews', '{}'::jsonb) || jsonb_build_object(${String(out.draft_index)}::text, ${entry}::jsonb))
+                       else '{}'::jsonb end)
+            where id = ${extractionId}`;
 }
 
 export async function purgeExpiredPreviews(sql: Sql = db()): Promise<number> {
