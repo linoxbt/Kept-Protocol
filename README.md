@@ -2,25 +2,19 @@
 
 **Promises made. Evidence tracked. Commitments verified.**
 
-Kept turns public crypto promises into structured commitments, checks them with deterministic code against Base chain data, and keeps a cited, versioned, replayable record of every result. SERV Reasoning reads the promises. Code decides the facts. No AI output is ever the final word on what happened onchain.
+Kept turns public crypto promises into structured commitments, checks them with deterministic code against Base chain data, and keeps a cited, versioned, replayable record of every result. Three SERV Graph Sharding graphs read the promises. Code decides the facts. No AI output is ever the final word on what happened onchain.
 
 The feature that matters most: **projects quietly rewrite their promises after breaking them, and Kept catches it.** Every version of a promise is kept. When a revision excuses a transfer that already happened, Kept flags it: *condition relaxed after the event*.
 
-Built for SERV Hackathon Edition 02 (Open Track).
+Built for SERV Hackathon Edition 02 (Open Track), and rebuilt on SERV Graph Sharding for the Hackathon 02 Expansion Round.
 
 ---
-
-## SERV Graph Sharding (Expansion Round)
-
-Kept's three reading steps (locate, extract, classify) run as SERV Graph Sharding graphs when their
-`gr_` ids are set, with the same validation as before and a per-call fallback to SERV Reasoning.
-Graph prompts, setup steps and env vars are in [`graphs/`](graphs/README.md).
 
 ## What it does
 
 | Capability | What you get |
 |---|---|
-| **Extraction** (SERV) | Paste a docs URL or text. SERV locates promises, extracts structured fields and classifies how each can be verified. Every number, date and address must appear in the quote or be declared as derived, or the draft goes to review. |
+| **Extraction** (SERV Graph Sharding) | Paste a docs URL or text. Three SERV graphs locate the promises, extract structured fields and classify how each can be verified. Every number, date and address must appear in the quote or be declared as derived, or the draft goes to review. |
 | **Verification** (code) | Pure, versioned functions check each condition against finalized Base blocks: locks (`erc20_outflow_v1`), vesting schedules (`vesting_schedule_v1`) and burns (`burn_v1`). |
 | **Fineprint receipts** | Every check produces a receipt: RFC 8785 canonical JSON, SHA-256, hash-chained per commitment, EIP-191-signed, Merkle-anchored on Base through EAS. Anyone can verify it without trusting Kept. |
 | **Precedent** | Sources are re-captured and diffed. Wording-only changes attach a snapshot; policy changes become a new version only after review. Old versions are frozen at the database level. The retroactive-revision flag shows when a revision excuses an earlier transfer. |
@@ -58,29 +52,36 @@ Graph prompts, setup steps and env vars are in [`graphs/`](graphs/README.md).
 
 Records get page titles and share cards (Open Graph images) generated from their live status.
 
-## How Kept uses SERV Reasoning
+## How Kept uses SERV: Graph Sharding first, Reasoning as the fallback
 
-SERV is called only on the language side, at three call sites. It is never asked whether something happened onchain, so if SERV is down, monitoring keeps running.
+SERV is called only on the language side, at three steps. It is never asked whether something happened onchain, so if SERV is down, monitoring keeps running.
 
-| # | Call site | Model (configurable) | SERV features | Output, validated by code |
-|---|---|---|---|---|
-| 1 | Locate commitments | `gpt-5.4-mini` | `serv_prompt_guard`, strict `json_schema` | Verbatim quotes. Code finds each one in the snapshot and drops any that is not an exact substring, or that overlaps text addressed to an AI. |
-| 2 | Extract fields | `gpt-5.4-mini-serv-kronos` | **Kronos** (audits the reasoning prompt), **Shadow Agent** (`serv_shadow_agent` with a checkable hint), strict `json_schema` | Zod validation, then a grounding check: every number, date and address must appear in the excerpt or be listed in `derived`. EIP-55 checksums, look-alike (poisoning) detection, unit traps, third-party wallets. |
-| 3 | Classify verifiability ×2 | `gpt-6-luna-serv-multipath` | **Multipath** over a numbered policy matrix | Two runs must agree, and must match the same matrix implemented in code (`src/extraction/rules.ts`). Disagreement sends the draft to review. |
+Each step is its own **SERV Graph Sharding** graph, built in the OpenServ console from a plain-language prompt in [`graphs/`](graphs/README.md). Inside every graph the work is split by what each part is good at: code does the exact work (splitting text, copying quotes verbatim, pulling numbers, dates and addresses), small **decision** nodes pick from fixed lists, and an **agent** node only writes where writing is needed.
+
+| # | Step | Graph | Code nodes | Decision nodes | Agent nodes | Kept's own checks after the graph |
+|---|---|---|---|---|---|---|
+| 1 | Locate commitments | `SERV_GRAPH_LOCATE_ID` | split sentences, flag text addressed to an AI, keep candidates, join and quote verbatim | category per candidate (or *not a commitment*) | none | every quote must be an exact substring of the snapshot and must not overlap injected text |
+| 2 | Extract fields | `SERV_GRAPH_EXTRACT_ID` | pull numbers, dates, durations and 0x addresses; normalise units; compute dates only from written ones | category, comparator, amount unit, address roles | one plain-sentence summary | strict schema, then grounding: every number, date and address must appear in the excerpt or be listed in `derived`; checksums and look-alike (poisoning) detection |
+| 3 | Classify verifiability ×2 | `SERV_GRAPH_CLASSIFY_ID` | read the fields, assemble the answer | the numbered R1–R10 policy matrix | none | two runs must agree, and must match the same matrix implemented in code (`src/extraction/rules.ts`) |
+
+How a graph is called (`src/serv/graph.ts`): a normal `POST /v1/responses` with the graph's `gr_` id as the model, Kept's versioned prompt as `instructions` and the fenced, untrusted document as `input`. If a graph rejects the strict JSON format, the schema moves into the instructions and the call is sent once more. **A graph is a better reader, never a judge**: its answer goes through exactly the same validation as before.
+
+**Fallback.** A step with no graph id, or whose graph run fails (a beta graph can return 502), calls SERV Reasoning directly for that one call, with the same models and features as before: `gpt-5.4-mini` with `serv_prompt_guard` to locate, `gpt-5.4-mini-serv-kronos` with **Kronos** and **Shadow Agent** to extract, and `gpt-6-luna-serv-multipath` with **Multipath** to classify. A failed graph run is charged as a retry and stored as *fell back*, so it never counts as a graph answer.
 
 The sentence the UI shows as *what exactly is checked* is written by code from the spec (`src/core/describe.ts`), never taken from the model: in live testing SERV's own summary inverted a lock's direction while its structured fields were right.
 
-Confidence is computed, never asked for: grounding passed, the two Multipath runs agree, and the code rules agree. Every call is metered (`serv_calls`: model, prompt version and SHA-256, tokens, latency, estimated cost), with a daily budget that every call reserves against before it is sent (so concurrent extractions cannot overspend it). The admin console shows SERV calls per commitment.
+Confidence is computed, never asked for: grounding passed, the two classify runs agree, and the code rules agree. Every call is metered (`serv_calls`: the graph id or model, prompt version and SHA-256, tokens, latency, estimated cost), with a daily budget that every call reserves against before it is sent (so concurrent extractions cannot overspend it). The admin console shows how many calls each graph served.
 
-Transport policy: 429 → exponential backoff honouring `Retry-After`; 5xx and Shadow Agent 502 → two retries, then review; 60 s timeout (180 s for extraction, where an uncached Kronos audit plus Shadow Agent revisions took about 116 s in testing); 400 → no retry; 401 → halt; five consecutive failures open the circuit for five minutes. A refused, truncated or invalid response is a failure, never data.
+Transport policy: 429 → exponential backoff honouring `Retry-After`; 5xx and Shadow Agent 502 → two retries, then review; 60 s timeout (180 s for extraction and for graph runs); 400 → no retry; 401 → halt; five consecutive failures open the circuit for five minutes. A refused, truncated or invalid response is a failure, never data.
 
 ---
 
 ## Architecture
 
 ```
-            ┌──────────── System 01: Promise Intelligence (SERV) ───────────┐
+            ┌──────── System 01: Promise Intelligence (SERV graphs) ────────┐
  URL/text → │ capture (SSRF-safe) → locate → extract → classify ×2 → grounding │ → draft
+            │   (each step: a SERV Graph Sharding graph, Reasoning fallback)   │
             └──────────────────────────────────────────────────────────────────┘
                                          │ human review / try-it preview
                                          ▼
@@ -103,7 +104,8 @@ Transport policy: 429 → exponential backoff honouring `Retry-After`; 5xx and S
 src/core         pure verification methods, status engine, Precedent, Hindcast
 src/receipts     canonical JSON, hashing, EIP-191 signing, Merkle proofs
 src/chain        viem adapter (adaptive log chunking, finality, confirmation), fixture chain
-src/serv         SERV client, versioned prompts, strict schemas
+src/serv         SERV client, Graph Sharding route, versioned prompts, strict schemas
+graphs           the three Graph Sharding prompts pasted into the OpenServ console
 src/extraction   capture, pipeline, grounding and adversarial checks, policy rules, spec builder
 src/services     evidence cache, checks, extraction/confirmation, versions, replay, webhooks, anchoring
 src/grifter      adversarial golden suite and runner
@@ -124,13 +126,13 @@ npm run db:migrate
 npm run dev                         # http://localhost:3000
 ```
 
-Without `SERV_API_KEY`, new extractions pause; monitoring, receipts, Precedent and Hindcast all work, and reviewers can write grounded manual drafts from the admin console.
+Set `SERV_GRAPH_LOCATE_ID`, `SERV_GRAPH_EXTRACT_ID` and `SERV_GRAPH_CLASSIFY_ID` to the graphs' `gr_` ids to run extraction on Graph Sharding ([setup](graphs/README.md)). Without `SERV_API_KEY`, new extractions pause; monitoring, receipts, Precedent and Hindcast all work, and reviewers can write grounded manual drafts from the admin console.
 
 Secrets bootstrap themselves: on first start with a database, Kept generates its receipt-signing key, anchoring operator key, session secret, cron secret and a one-time admin setup token, and stores them in its own database (AES-256-GCM encrypted when `KEPT_SECRETS_KEK` is set). An environment variable always wins. The first admin opens `/admin/setup` with the setup token printed in the server log and sets a password.
 
 | Script | Does |
 |---|---|
-| `npm test` | 97 unit and integration tests (74 unit, 23 integration). Integration tests need Postgres at `DATABASE_URL_TEST` and are skipped when none is reachable. `KEPT_E2E_URL=… npx vitest run tests/e2e` runs read-only HTTP checks against a deployment. |
+| `npm test` | 105 unit and integration tests (82 unit, 23 integration). Integration tests need Postgres at `DATABASE_URL_TEST` and are skipped when none is reachable. `KEPT_E2E_URL=… npx vitest run tests/e2e` runs read-only HTTP checks against a deployment. |
 | `npm run grifter` | Runs the adversarial suite offline. `-- --live` sends every source to SERV; `--save` stores the run. |
 | `npm run worker` | Long-running monitor: due checks, source watching, deadline alerts, webhooks, and automatic EAS anchoring once the operator key is funded. |
 | `npm run anchor` | Attests the pending Merkle root on Base through EAS by hand. `-- --register-schema` runs once. |
@@ -142,6 +144,7 @@ Secrets bootstrap themselves: on first start with a database, Kept generates its
 The reference deployment:
 
 - **Web and API:** Railway runs `next start` (no function time limits; long work runs as background jobs that the UI polls).
+- **SERV graphs:** set the three `SERV_GRAPH_*_ID` variables on both the web and the worker service.
 - **Worker:** Railway runs `Dockerfile.worker`, which migrates the database and then ticks every 60 s. Any HTTP cron can also call `GET /api/cron/tick` with `Authorization: Bearer $CRON_SECRET`; deliveries and anchoring are locked, so two schedulers never double-send.
 - **Database:** Railway Postgres on the private network only (no public TCP proxy).
 - **Public domain:** Netlify proxies `/*` to the Railway web service (`netlify.toml`). At deploy time, `KEPT_EDGE_TOKEN=… node scripts/netlify-edge-config.mjs > netlify.toml` adds the `x-kept-edge` header that lets the app trust Netlify's client-IP header for rate limits; only the token's SHA-256 is in the repository.
