@@ -153,9 +153,7 @@ describe("live demo opt-in", () => {
   });
 
   it("shares the anchoring lock id, so demo and anchoring never send from the operator key at once", async () => {
-    const src = (await import("node:fs")).readFileSync("src/services/anchor.ts", "utf8");
-    const m = src.match(/const ANCHOR_LOCK = ([\d_]+)/) ?? src.match(/ANCHOR_LOCK\s*=\s*([\d_]+)/);
-    expect(m).not.toBeNull();
-    expect(Number(m![1].replace(/_/g, ""))).toBe(OPERATOR_KEY_LOCK);
+    const anchor = await import("@/services/anchor");
+    expect(OPERATOR_KEY_LOCK).toBe(anchor.OPERATOR_KEY_LOCK);
   });
 });

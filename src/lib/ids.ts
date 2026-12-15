@@ -21,6 +21,6 @@ export function ulid(now = Date.now()): string {
   return time + rand;
 }
 
-export type IdPrefix = "kp" | "ks" | "kn" | "kx" | "kc" | "kv" | "kk" | "ke" | "kr" | "ka" | "ksc" | "kh" | "kg" | "kw" | "kpay" | "ksv" | "kd" | "kj" | "ksh" | "kmr" | "kmt" | "kwd" | "kcr";
+export type IdPrefix = "kp" | "ks" | "kn" | "kx" | "kc" | "kv" | "kk" | "ke" | "kr" | "ka" | "ksc" | "kh" | "kg" | "kw" | "kpay" | "ksv" | "kd" | "kj" | "ksh" | "kmr" | "kmt" | "kwd" | "kcr" | "ki";
 
 export const newId = (prefix: IdPrefix) => `${prefix}_${ulid()}`;

@@ -45,7 +45,7 @@ export async function openDispute(
     insert into disputes (id, commitment_id, reason, evidence_url, contact, requester_hash)
     values (${id}, ${input.commitmentId}, ${reason.slice(0, 4000)}, ${input.evidenceUrl ?? null}, ${input.contact?.slice(0, 200) ?? null}, ${input.requester})
     returning ${sql.unsafe(PUBLIC_COLS)}`;
-  await enqueue(sql, "commitment.disputed", input.commitmentId, `${id}:opened`, { commitment_id: input.commitmentId, dispute_id: id, status: "open" });
+  // Followers hear about a dispute only once a reviewer accepts it: an open one is unreviewed text.
   return row;
 }
 
@@ -85,7 +85,10 @@ export async function decideDispute(
     await tx`insert into admin_log (action, target, detail) values (${`dispute_${input.action}`}, ${input.id}, ${tx.json({ note, reviewer: input.reviewer })})`;
     // Re-check now so the overlay is applied (accept) or lifted (reject/resolve) with a fresh receipt.
     await tx`update commitments set next_check_at = now(), final = false where id = ${d.commitment_id}`;
-    await enqueue(tx, "commitment.disputed", d.commitment_id, `${input.id}:${next}`, { commitment_id: d.commitment_id, dispute_id: input.id, status: next });
+    // Notify only what followers were told about: an acceptance, and its later resolution or reversal.
+    if (next !== "rejected" || d.status === "accepted") {
+      await enqueue(tx, "commitment.disputed", d.commitment_id, `${input.id}:${next}`, { commitment_id: d.commitment_id, dispute_id: input.id, status: next });
+    }
     return row;
   });
 }

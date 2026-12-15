@@ -73,9 +73,13 @@ async function Receipt({ params }: { params: Promise<{ id: string }> }) {
         </div>
         <div className="flex flex-wrap items-center gap-4">
           <StatusChip status={b.result.status} final={b.result.final} size="lg" />
-          <span className="mono">
-            {formatUnits(BigInt(b.result.computed_value), s.token.decimals)} / {formatUnits(BigInt(b.result.threshold_base_units), s.token.decimals)} {sym}
-          </span>
+          {String(b.result.outcome) === "error" ? (
+            <span className="text-sm text-atrisk">Check failed. The last status stands until the next check.</span>
+          ) : (
+            <span className="mono">
+              {formatUnits(BigInt(b.result.computed_value), s.token.decimals)} / {formatUnits(BigInt(b.result.threshold_base_units), s.token.decimals)} {sym}
+            </span>
+          )}
         </div>
         <p className="text-sm">{prettyReason(b.result.reason)}</p>
         {b.evidence.length ? (

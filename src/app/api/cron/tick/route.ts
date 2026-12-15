@@ -5,7 +5,7 @@ import { tick } from "@/services/monitor";
 
 export const maxDuration = 300;
 
-/** Scheduler entry point (Vercel Cron, GitHub Actions or any HTTP cron). Bearer CRON_SECRET. */
+/** Scheduler entry point (GitHub Actions or any HTTP cron; the Railway worker does not need it). Bearer CRON_SECRET. */
 export const GET = route(async (req: Request) => {
   const secret = env().CRON_SECRET;
   // Constant-time comparison, so the secret cannot be recovered byte by byte from response timing.

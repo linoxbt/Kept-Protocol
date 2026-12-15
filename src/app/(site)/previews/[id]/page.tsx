@@ -97,6 +97,9 @@ function missing(d: Draft): string[] {
 
 function verdict(d: Draft): { label: string; tone: string } {
   const method = d.classification?.method_id ?? "none";
+  // R0: a blocking flag (unit, borrowed value, injection) stopped the rules; the reviewer can fix it.
+  if ((d.classification as { rules?: string } | undefined)?.rules === "R0" || (method === "none" && hasBlockingFlag(d.flags)))
+    return { label: "Needs more detail", tone: "border-atrisk/60 text-atrisk" };
   if (method === "none" || !METHOD[method]) return { label: "Not checkable onchain", tone: "border-line-strong text-muted" };
   if (missing(d).length || hasBlockingFlag(d.flags) || !d.confidence.grounding) return { label: "Needs more detail", tone: "border-atrisk/60 text-atrisk" };
   return { label: "Ready to check", tone: "border-verified/60 text-verified" };

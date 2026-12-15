@@ -10,7 +10,7 @@
 import { db, type Sql } from "@/db/client";
 import { newId } from "@/lib/ids";
 import { runGrifter } from "@/grifter/runner";
-import { demoStatus } from "./demo";
+import { demoEnabled, demoStatus } from "./demo";
 import { runHindcastFor } from "./hindcast";
 
 let done = false;
@@ -31,7 +31,7 @@ export async function ensureShowcase(sql: Sql = db()): Promise<{ hindcast?: stri
     }
     const demo = await demoStatus(sql);
     // Settled only once the replay exists, or when no demo will ever run in this deployment.
-    let hindcastSettled = process.env.KEPT_DEMO_AUTO === "0";
+    let hindcastSettled = !demoEnabled();
     if (demo?.commitment_id) {
       hindcastSettled = true;
       if (demo.stage !== "done") hindcastSettled = false;

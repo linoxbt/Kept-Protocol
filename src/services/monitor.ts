@@ -13,7 +13,10 @@ import { failStaleJobs } from "./jobs";
 import { recaptureSource, type WatchResult } from "./precedent";
 import { purgeExpiredPreviews } from "./preview";
 import { enqueue, runCheck } from "./verify";
-import { deliverOutbox } from "./webhooks";
+import { deliverOutbox, pruneDeliveredEvents } from "./webhooks";
+
+/** Delivered webhook and outbox rows are pruned at most once an hour per process. */
+let lastPruneAt = 0;
 
 export interface TickReport {
   checks: { commitmentId: string; status?: string; changed?: boolean; error?: string }[];
@@ -21,6 +24,7 @@ export interface TickReport {
   deadlines: number;
   outbox: { queued: number; delivered: number; failed: number };
   purged: number;
+  pruned?: { deliveries: number; outbox: number } | { error: string };
   anchor: { anchored: number; skipped?: string; tx?: string };
   demo: { stage: string; detail?: string };
   curated?: { added: string[]; failed: { slug: string; error: string }[] };
@@ -92,6 +96,10 @@ export async function tick(opts: { maxChecks?: number; maxSources?: number; dead
   report.deadlines = await raiseDeadlineAlerts(sql);
   report.outbox = await deliverOutbox(50, sql);
   report.purged = await purgeExpiredPreviews(sql);
+  if (Date.now() - lastPruneAt > 3_600_000) {
+    lastPruneAt = Date.now();
+    report.pruned = await pruneDeliveredEvents(sql).catch((e) => ({ error: e instanceof Error ? e.message.slice(0, 200) : String(e) }));
+  }
   await failStaleJobs(sql);
   report.anchor = await autoAnchor(sql);
   report.demo = await advanceDemo(sql);

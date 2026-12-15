@@ -25,17 +25,14 @@ import { db, type Sql } from "@/db/client";
 import { env } from "@/lib/env";
 import { openValue, sealValue } from "@/lib/secrets";
 import artifact from "@/demo/kept-demo-token.json";
-import { withSessionLock } from "./anchor";
+import { OPERATOR_KEY_LOCK, withSessionLock } from "./anchor";
 import { confirmDraft, createManualDraft } from "./extractions";
 import { confirmVersion } from "./precedent";
 import { addSource, captureForSource, createProject, getProjectBySlugOrId, storeSnapshot, type SourceRow } from "./sources";
 
 export const DEMO_SLUG = "kept-demo-labs";
-/**
- * The anchoring run's advisory lock id (ANCHOR_LOCK in ./anchor.ts). The demo takes the same lock so
- * that the two never send from the operator key at once (a shared nonce). Keep the two values equal.
- */
-export const OPERATOR_KEY_LOCK = 7_310_001;
+/** The demo sends from the operator key under the anchoring lock (OPERATOR_KEY_LOCK), so the two never share a nonce. */
+export { OPERATOR_KEY_LOCK };
 const MIN_DEPLOY_BALANCE = parseEther("0.00005");
 const TEAM_GAS = parseEther("0.00002");
 

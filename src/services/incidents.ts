@@ -6,7 +6,7 @@
  * it. One open incident per commitment and kind (unique partial index in 015_incidents_indexes.sql).
  */
 import { db, type Q, type Sql } from "@/db/client";
-import { ulid } from "@/lib/ids";
+import { newId } from "@/lib/ids";
 
 export type IncidentKind = "provider_disagreement";
 
@@ -23,7 +23,7 @@ export interface IncidentRow {
 
 /** Opens an incident unless one of the same kind is already open. Returns the open incident's id. */
 export async function openIncident(tx: Q, input: { commitmentId: string; receiptId: string | null; kind: IncidentKind; detail: string }): Promise<{ id: string; opened: boolean }> {
-  const id = `ki_${ulid()}`; // "ki" is not in IdPrefix (src/lib/ids.ts belongs to another stream)
+  const id = newId("ki");
   const ins = await tx<{ id: string }[]>`
     insert into incidents (id, commitment_id, receipt_id, kind, detail)
     values (${id}, ${input.commitmentId}, ${input.receiptId}, ${input.kind}, ${input.detail.slice(0, 2000)})
