@@ -17,7 +17,7 @@ import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto"
 import { db } from "@/db/client";
 import { hit, unhit } from "@/services/ratelimit";
 import { env } from "./env";
-import { clientIp, peerIdentity, PEER_LIMIT_FACTOR, Problem } from "./http";
+import { assertSameSite, clientIp, peerIdentity, PEER_LIMIT_FACTOR, Problem } from "./http";
 import { openValue, verifyPassword } from "./secrets";
 
 export const SESSION_COOKIE = "kept_session";
@@ -215,7 +215,11 @@ export function cookieValue(req: Request, name: string): string | null {
 }
 
 export async function isAdminRequest(req: Request): Promise<boolean> {
-  if (await validSession(cookieValue(req, SESSION_COOKIE))) return true;
+  if (await validSession(cookieValue(req, SESSION_COOKIE))) {
+    // A session cookie rides along on any request the browser makes; writes must come from Kept's own pages.
+    if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) assertSameSite(req);
+    return true;
+  }
   const auth = req.headers.get("authorization");
   if (!auth?.startsWith("Bearer ")) return false;
   return verifyCredential(req, auth.slice(7).trim());

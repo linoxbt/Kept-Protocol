@@ -8,7 +8,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import postgres from "postgres";
 import { closeDb, db } from "@/db/client";
 import { resetEnvCache } from "@/lib/env";
-import { createSession, resetSessionEpochCache, validSession, verifyCredential } from "@/lib/auth";
+import { createSession, isAdminRequest, resetSessionEpochCache, validSession, verifyCredential } from "@/lib/auth";
+import { GET as getExtractionRoute } from "@/app/api/v1/extractions/[id]/route";
 import { limitPeer, PEER_LIMIT_FACTOR } from "@/lib/http";
 import { FixtureServClient, ServError } from "@/serv/client";
 import { MAX_VISITOR_CHECKS, RateLimited, startPreview, storePreviewCheck, type PreviewCheck } from "@/services/preview";
@@ -140,5 +141,26 @@ describe.skipIf(!DB_UP)("web guards", () => {
     await expect(startPreview({ url, requester: `r3-${run}` }, sql)).rejects.toThrow(/busy/);
     delete process.env.TRYIT_GLOBAL_PER_HOUR;
     await sql`delete from rate_limits where key = 'tryit:*'`;
+  });
+
+  it("refuses a cross-site write carried by the admin session cookie, but not reads or same-site writes (S7)", async () => {
+    resetSessionEpochCache();
+    const s = await createSession();
+    const cookie = `kept_session=${s.value}`;
+    await expect(isAdminRequest(new Request("https://k/api/v1/projects", { method: "POST", headers: { cookie, "sec-fetch-site": "cross-site" } }))).rejects.toMatchObject({ status: 403 });
+    expect(await isAdminRequest(new Request("https://k/api/v1/projects", { method: "POST", headers: { cookie, "sec-fetch-site": "same-origin" } }))).toBe(true);
+    expect(await isAdminRequest(new Request("https://k/api/v1/extractions/x", { headers: { cookie, "sec-fetch-site": "cross-site" } }))).toBe(true);
+  });
+
+  it("does not publish requester_hash on a preview (S7)", async () => {
+    const id = `kx_rh_${run}`;
+    await sql`insert into extractions (id, content_sha256, preview, status, requester_hash) values (${id}, 'x', true, 'done', 'secret-requester-hash')`;
+    const res = await getExtractionRoute(new Request(`https://k/api/v1/extractions/${id}`), { params: Promise.resolve({ id }) });
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.id).toBe(id);
+    expect(body).not.toHaveProperty("requester_hash");
+    expect(JSON.stringify(body)).not.toContain("secret-requester-hash");
+    await sql`delete from extractions where id = ${id}`;
   });
 });

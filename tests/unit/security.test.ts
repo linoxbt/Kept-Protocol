@@ -164,3 +164,82 @@ describe("preview readiness", () => {
     delete process.env.TRYIT_GLOBAL_PER_HOUR;
   });
 });
+
+describe("smaller hardening (audit S7)", () => {
+  const post = (h: Record<string, string>, body = "{}") => new Request("https://origin.internal/api/v1/x", { method: "POST", headers: h, body });
+
+  it("refuses cross-site browser requests and accepts same-site ones", async () => {
+    const { assertSameSite } = await import("@/lib/http");
+    expect(() => assertSameSite(post({ "sec-fetch-site": "cross-site" }))).toThrow(/own pages/);
+    expect(() => assertSameSite(post({ "sec-fetch-site": "same-origin" }))).not.toThrow();
+    expect(() => assertSameSite(post({ "sec-fetch-site": "same-site" }))).not.toThrow();
+    expect(() => assertSameSite(post({ origin: "https://evil.example" }))).toThrow(/own pages/);
+    expect(() => assertSameSite(post({ origin: "null" }))).toThrow(/own pages/);
+    expect(() => assertSameSite(post({ origin: "https://origin.internal" }))).not.toThrow();
+    // Behind the Netlify proxy the browser's Origin is the public host.
+    expect(() => assertSameSite(post({ origin: "https://kept-protocol.netlify.app", "x-forwarded-host": "kept-protocol.netlify.app" }))).not.toThrow();
+    expect(() => assertSameSite(post({}))).not.toThrow();
+  });
+
+  it("makes a cookie session send application/json from the same site, and leaves Bearer and anonymous callers alone", async () => {
+    const { parseBody } = await import("@/lib/http");
+    const { z } = await import("zod");
+    const S = z.object({ a: z.number() });
+    const body = JSON.stringify({ a: 1 });
+    await expect(parseBody(post({ cookie: "kept_session=1.abc", "content-type": "text/plain" }, body), S)).rejects.toMatchObject({ status: 415 });
+    await expect(parseBody(post({ cookie: "kept_session=1.abc", "content-type": "application/json", "sec-fetch-site": "cross-site" }, body), S)).rejects.toMatchObject({ status: 403 });
+    expect(await parseBody(post({ cookie: "kept_session=1.abc", "content-type": "application/json; charset=utf-8", "sec-fetch-site": "same-origin" }, body), S)).toEqual({ a: 1 });
+    expect(await parseBody(post({ "content-type": "text/plain" }, body), S)).toEqual({ a: 1 });
+    expect(await parseBody(post({ cookie: "kept_session=1.abc", authorization: "Bearer k", "content-type": "text/plain" }, body), S)).toEqual({ a: 1 });
+  });
+
+  it("never advertises localhost as the x402 resource", async () => {
+    const { x402Origin } = await import("@/lib/http");
+    const { resetEnvCache } = await import("@/lib/env");
+    const r = new Request("https://origin.internal/api/v1/agent/commitments");
+    const prev = { node: process.env.NODE_ENV, base: process.env.PUBLIC_BASE_URL };
+    const set = (k: string, v: string | undefined) => {
+      if (v === undefined) delete (process.env as Record<string, string | undefined>)[k];
+      else (process.env as Record<string, string | undefined>)[k] = v;
+      resetEnvCache();
+    };
+    try {
+      set("PUBLIC_BASE_URL", "https://kept-protocol.netlify.app/");
+      expect(x402Origin(r)).toBe("https://kept-protocol.netlify.app");
+      set("PUBLIC_BASE_URL", undefined);
+      set("NODE_ENV", "production");
+      expect(x402Origin(r)).toBeNull();
+      set("NODE_ENV", "development");
+      expect(x402Origin(r)).toBe("https://origin.internal");
+    } finally {
+      set("NODE_ENV", prev.node);
+      set("PUBLIC_BASE_URL", prev.base);
+    }
+  });
+
+  it("starts a try-it preview from a link only when it came from Kept's own home form", async () => {
+    const { autoStart } = await import("@/app/(site)/try/tryit");
+    const p = (q: string) => new URLSearchParams(q);
+    const origin = "https://kept-protocol.netlify.app";
+    expect(autoStart(p("url=https://x.example&go=1"), `${origin}/`, origin)).toBe(true);
+    expect(autoStart(p("url=https://x.example"), `${origin}/`, origin)).toBe(false);
+    expect(autoStart(p("url=https://x.example&go=1"), "https://evil.example/", origin)).toBe(false);
+    expect(autoStart(p("url=https://x.example&go=1"), "", origin)).toBe(false);
+  });
+
+  it("compares the cron secret in constant time and refuses a wrong or missing one", async () => {
+    const { resetEnvCache } = await import("@/lib/env");
+    process.env.CRON_SECRET = "a-cron-secret-for-tests-0000";
+    resetEnvCache();
+    try {
+      const { GET } = await import("@/app/api/cron/tick/route");
+      for (const h of [{} as Record<string, string>, { authorization: "Bearer wrong" }, { authorization: "Bearer a-cron-secret-for-tests-000" }]) {
+        const res = await GET(new Request("https://k/api/cron/tick", { headers: h }), undefined as never);
+        expect(res.status).toBe(401);
+      }
+    } finally {
+      delete process.env.CRON_SECRET;
+      resetEnvCache();
+    }
+  });
+});

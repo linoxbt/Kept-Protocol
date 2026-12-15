@@ -12,7 +12,7 @@ import { decodePaymentResponseHeader } from "@x402/core/http";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { db } from "@/db/client";
 import { env } from "./env";
-import { baseUrl } from "./http";
+import { x402Origin } from "./http";
 import { newId } from "./ids";
 
 type Handler = (req: NextRequest) => Promise<NextResponse>;
@@ -29,7 +29,14 @@ export function paid(path: string, description: string, handler: Handler): Handl
       );
     }
     // Behind the edge proxy the request URL is the internal origin; advertise the public one.
-    const resource = `${baseUrl()}${path}`;
+    const origin = x402Origin(req);
+    if (!origin) {
+      return NextResponse.json(
+        { type: "https://kept.dev/problems/payments-not-configured", title: "Payments not configured", status: 503, detail: "PUBLIC_BASE_URL is not set on this deployment, so the paid resource has no public address" },
+        { status: 503, headers: { "content-type": "application/problem+json" } },
+      );
+    }
+    const resource = `${origin}${path}`;
     const cacheKey = [path, resource, e.X402_PAY_TO, e.X402_NETWORK, e.X402_PRICE, e.X402_FACILITATOR_URL].join("|");
     let wrapped = cache.get(cacheKey);
     if (!wrapped) {

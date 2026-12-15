@@ -5,7 +5,20 @@ import { useEffect, useRef, useState } from "react";
 /**
  * Try it: submit a URL or text, then open the preview's own page, which follows the extraction
  * live and shows the full result. Old /try?preview=<id> links go straight to that page.
+ * /try?url=… only fills the form: a link on another site must not spend Kept's budget or make a
+ * visitor start a reading they did not ask for. It starts at once only when it came from Kept's own
+ * home-page form (go=1 and a same-origin referrer).
  */
+export function autoStart(params: { get(name: string): string | null }, referrer: string, origin: string): boolean {
+  if (params.get("go") !== "1" || !params.get("url")) return false;
+  try {
+    return new URL(referrer).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+/** The try-it form. */
 export function TryIt() {
   const router = useRouter();
   const params = useSearchParams();
@@ -43,7 +56,7 @@ export function TryIt() {
       const preview = params.get("preview");
       const u = params.get("url");
       if (preview) router.replace(`/previews/${encodeURIComponent(preview)}`);
-      else if (u) void run(u, "", "url");
+      else if (u && autoStart(params, document.referrer, window.location.origin)) void run(u, "", "url");
     }, 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -73,6 +86,9 @@ export function TryIt() {
             <textarea id="try-text" className="input mono h-40" required minLength={20} placeholder="Team tokens held at 0x… are locked for 12 months from March 1, 2026." value={text} onChange={(e) => setText(e.target.value)} />
           </>
         )}
+        {mode === "url" && params.get("url") && !busy && params.get("go") !== "1" ? (
+          <p className="text-xs text-muted">A link filled in this address. Check it is the page you want read, then press Extract commitments.</p>
+        ) : null}
         <button className="btn" disabled={busy}>{busy ? "Starting…" : "Extract commitments"}</button>
         {busy ? <p className="text-xs text-muted">Opening the preview page. SERV usually needs 1 to 8 minutes to read a page; you can watch it there.</p> : null}
       </form>

@@ -74,6 +74,7 @@ export async function readCapped(req: Request, max: number): Promise<string> {
 
 /** Reads a small urlencoded or multipart form with the byte cap; null when it cannot be parsed. */
 export async function readForm(req: Request): Promise<FormData | null> {
+  if (cookieAuthed(req)) assertSameSite(req);
   const text = await readCapped(req, MAX_FORM_BYTES);
   try {
     return await new Response(text, { headers: { "content-type": req.headers.get("content-type") ?? "application/x-www-form-urlencoded" } }).formData();
@@ -97,7 +98,67 @@ export function safeRedirectPath(next: string, fallback: string): string {
   }
 }
 
+/** True when the request carries the admin session cookie and no Authorization header (a browser session). */
+export function cookieAuthed(req: Request): boolean {
+  if (req.headers.get("authorization")) return false;
+  return /(?:^|;\s*)kept_session=[^;]+/.test(req.headers.get("cookie") ?? "");
+}
+
+function sameSiteHosts(req: Request): Set<string> {
+  const hosts = new Set<string>();
+  const add = (h: string | null | undefined) => {
+    const v = h?.split(",")[0].trim().toLowerCase();
+    if (v) hosts.add(v);
+  };
+  add(new URL(req.url).host);
+  add(req.headers.get("host"));
+  add(req.headers.get("x-forwarded-host"));
+  if (process.env.PUBLIC_BASE_URL) {
+    try {
+      add(new URL(process.env.PUBLIC_BASE_URL).host);
+    } catch {
+      // ignored: env() validates it elsewhere
+    }
+  }
+  return hosts;
+}
+
+/**
+ * Refuses a cross-site browser request. Uses Sec-Fetch-Site where the browser sends it (every
+ * current browser does), else the Origin header against this site's hosts (the request's own,
+ * Host, X-Forwarded-Host and PUBLIC_BASE_URL, so it works behind the Netlify proxy). A request with
+ * neither is not from a browser that could be driven cross-site, so it passes.
+ */
+export function assertSameSite(req: Request): void {
+  const refuse = () => new Problem(403, "Cross-site request refused", "this action must come from Kept's own pages");
+  const site = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (site) {
+    if (site === "same-origin" || site === "same-site" || site === "none") return;
+    throw refuse();
+  }
+  const origin = req.headers.get("origin");
+  if (!origin) return;
+  let host: string;
+  try {
+    host = new URL(origin).host.toLowerCase();
+  } catch {
+    throw refuse();
+  }
+  if (!sameSiteHosts(req).has(host)) throw refuse();
+}
+
+/**
+ * Parses a JSON body. A browser session (cookie, no Authorization) must also send
+ * application/json from the same site: SameSite=Lax alone would let another site POST text/plain
+ * "JSON" with the cookie in some navigations, and a JSON content type forces a CORS preflight.
+ * Bearer and anonymous callers (agents, x402, scripts) are unaffected.
+ */
 export async function parseBody<T extends z.ZodType>(req: Request, schema: T): Promise<z.infer<T>> {
+  if (cookieAuthed(req)) {
+    const type = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (type !== "application/json") throw new Problem(415, "Unsupported media type", "send the body as application/json");
+    assertSameSite(req);
+  }
   let raw: unknown;
   const text = await readCapped(req, MAX_JSON_BYTES);
   try {
@@ -292,6 +353,19 @@ export function route<C>(handler: Handler<C>): Handler<C> {
       return toProblem(e, url.pathname);
     }
   };
+}
+
+/**
+ * The public origin to advertise in x402 payment requirements. PUBLIC_BASE_URL when set; outside
+ * production, the request's own origin; otherwise null (the caller answers 503), never a made-up
+ * localhost address. Forwarded-host headers are not used: a direct caller could set them to anything.
+ */
+export function x402Origin(req: Request): string | null {
+  const configured = process.env.PUBLIC_BASE_URL?.trim();
+  if (configured) return configured.replace(/\/$/, "");
+  if ((process.env.NODE_ENV ?? "development") === "production") return null;
+  const u = new URL(req.url);
+  return `${u.protocol}//${u.host}`;
 }
 
 export function baseUrl(req?: Request): string {
