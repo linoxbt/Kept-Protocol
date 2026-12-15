@@ -137,7 +137,7 @@ Secrets bootstrap themselves: on first start with a database, Kept generates its
 
 | Script | Does |
 |---|---|
-| `npm test` | 145 tests: 100 unit, 37 integration and 8 end-to-end HTTP checks. Integration tests need Postgres at `DATABASE_URL_TEST` (they drop and recreate it, so its name must contain `test` and its host must be local); without one they are skipped locally and **fail** in CI. The end-to-end checks run only with `KEPT_E2E_URL=…` (read-only against a deployment; writes need `KEPT_E2E_ADMIN_KEY`). |
+| `npm test` | 228 tests: 158 unit, 60 integration and 10 end-to-end HTTP checks. Integration tests need Postgres at `DATABASE_URL_TEST` (they drop and recreate it, so its name must contain `test` and its host must be local); without one they are skipped locally and **fail** in CI. The end-to-end checks run only with `KEPT_E2E_URL=…` (read-only against a deployment; writes need `KEPT_E2E_ADMIN_KEY`). |
 | `npm run dev:seed` | Fills a **local** dev database with a labelled demo project on the fixture chain and recorded SERV answers, so every page can be viewed without keys or gas. Refuses non-local databases. |
 | `npm run grifter` | Runs the adversarial suite offline. `-- --live` sends every source to SERV; `--save` stores the run. |
 | `npm run worker` | Long-running monitor: due checks, source watching, deadline alerts, webhooks, and automatic EAS anchoring once the operator key is funded. |
@@ -161,10 +161,12 @@ The reference deployment:
 
 Rate limits are keyed on the client IP that Netlify reports. The app trusts that header only when the request also carries the secret edge token, so callers who reach the Railway origin directly cannot pick their own IP.
 
-1. Generate a token once (e.g. `openssl rand -hex 32`) and keep it out of the repository.
-2. Netlify (build environment): set `KEPT_EDGE_TOKEN` to the token, and generate the deploy config with `node scripts/netlify-edge-config.mjs --out netlify.toml`. Don't redirect its output onto `netlify.toml` with `>`: the shell empties the file before the script reads it.
-3. Railway web service: set `KEPT_EDGE_TOKEN_SHA256` to the token's SHA-256 (the script prints it) and `KEPT_EDGE_STRICT=1`.
-4. Check `/api/v1/health`: `client_ip_source` should read `edge`.
+1. Generate a token once (e.g. `openssl rand -hex 32`, at least 32 lowercase hex characters) and keep it out of the repository.
+2. Netlify (build environment): set `KEPT_EDGE_TOKEN` to the token and redeploy. The build command runs `scripts/netlify-edge-config.mjs --if-token --out netlify.toml`, which adds the `X-Kept-Edge` header for you. To run it by hand, use `--out`; never redirect its output onto `netlify.toml` with `>`, because the shell empties the file before the script reads it.
+3. Railway web service: set `KEPT_EDGE_TOKEN_SHA256` to the token's SHA-256 (the script prints it). Do not set `KEPT_EDGE_STRICT` yet.
+4. Check `/api/v1/health`: `client_ip_source` must read `edge`. Only then set `KEPT_EDGE_STRICT=1` on Railway web. Setting STRICT before the header arrives would put every visitor in Netlify's shared egress bucket.
+5. Until then the app is not open: while the client IP is unverified, every per-IP limit also counts the connecting address at 20 times the limit, so a caller who spoofs the header is still capped.
+6. Break-glass: set `KEPT_ADMIN_KEY` (24+ characters, from a password manager) on Railway web. It signs in even when the sign-in limits are hit.
 
 ### The live demo (never against a real team)
 

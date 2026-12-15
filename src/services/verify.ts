@@ -524,10 +524,11 @@ async function recordCheck(
 
   await lease.stop();
   return sql.begin(async (tx) => {
-    const [locked] = await tx<{ status: string; final: boolean; lease: string | null; current_version_id: string | null }[]>`
-      select status, final, checking_since::text as lease, current_version_id from commitments where id = ${commitmentId} for update`;
+    const [locked] = await tx<{ status: string; final: boolean; status_reason: string | null; lease: string | null; current_version_id: string | null }[]>`
+      select status, final, status_reason, checking_since::text as lease, current_version_id from commitments where id = ${commitmentId} for update`;
     // Another process took the lease over (this run outlived it): write nothing, it has the newer read.
-    if (lease.state.lost || (locked.lease !== null && lease.state.lease !== null && locked.lease !== lease.state.lease)) throw new LeaseLost(commitmentId);
+    // A released lease (null) while this run still held one also means another runner finished first.
+    if (lease.state.lost || (lease.state.lease !== null && locked.lease !== lease.state.lease)) throw new LeaseLost(commitmentId);
     // The version or the dispute changed while this check ran: the receipt stands for what was read,
     // but it cannot settle the record. Not final, and checked again at once.
     const [nowDispute] = await tx<{ id: string }[]>`select id from disputes where commitment_id = ${commitmentId} and status = 'accepted' order by decided_at limit 1`;
@@ -567,7 +568,9 @@ async function recordCheck(
     } else if (confirmation.confirmation === "confirmed" || confirmation.confirmation === "not_needed") {
       await closeIncidents(tx, commitmentId, "provider_disagreement", `providers agree at check ${checkId} (receipt ${receipt.id})`);
     }
-    const changed = locked.status !== decision.status || locked.final !== final;
+    // A stale result keeps the record's status as it was: no status change, no notices. The immediate
+    // recheck reads the new version or dispute and moves the status if it should.
+    const changed = !stale && (locked.status !== decision.status || locked.final !== final);
     if (changed) {
       await tx`insert into status_changes (id, commitment_id, from_status, to_status, final, receipt_id, reason)
                values (${newId("ksc")}, ${commitmentId}, ${locked.status}, ${decision.status}, ${final}, ${receipt.id}, ${decision.reason})`;
@@ -595,10 +598,12 @@ async function recordCheck(
       await enqueue(tx, "transfer.detected", commitmentId, `${commitmentId}:transfer:${w.txHash}`, { commitment_id: commitmentId, tx_hash: w.txHash, detail: w.detail });
     }
     const nextIn = stale ? 0 : final ? 86_400 * 365 : collected.complete && !confirmation.inProgress ? bundle.commitment.check_interval_s : 60;
-    await tx`update commitments set status = ${decision.status}, final = ${final}, status_reason = ${decision.reason},
+    const keptStatus = stale ? locked.status : decision.status;
+    const keptReason = stale ? locked.status_reason : decision.reason;
+    await tx`update commitments set status = ${keptStatus}, final = ${final}, status_reason = ${keptReason},
                last_checked_at = now(), next_check_at = now() + make_interval(secs => ${nextIn}), checking_since = null
              where id = ${commitmentId}`;
-    return { checkId, receipt, decision: { ...decision, final }, changed };
+    return { checkId, receipt, decision: stale ? { ...decision, status: keptStatus as typeof decision.status, reason: keptReason ?? decision.reason, final: false } : { ...decision, final }, changed };
   });
 }
 

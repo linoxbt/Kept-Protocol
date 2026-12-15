@@ -119,8 +119,8 @@ not yet anchored.
 - **Disputes:** anyone can dispute a record; a reviewer decides, and every decision is public.
 - **Reviewer console:** review queue, manual drafts, webhooks, Grifter runs.
 - **Infrastructure:** security headers, rate limits on real client IPs, secrets encrypted at rest,
-  background jobs, append-only database tables. 145 automated tests (100 unit, 37 integration
-  against Postgres, 8 end-to-end HTTP checks) and CI on every push.
+  background jobs, append-only database tables. 228 automated tests (158 unit, 60 integration
+  against Postgres, 10 end-to-end HTTP checks), the 27-case Grifter suite, and CI on every push.
 
 **Revenue potential.** One paid flow is live today; three more are priced for the first pilots:
 

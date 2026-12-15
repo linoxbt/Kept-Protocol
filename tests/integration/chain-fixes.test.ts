@@ -209,11 +209,15 @@ describe.skipIf(!DB_UP)("chain fixes", () => {
       });
     };
     const r = await runCheck(c.id, { sql });
-    expect(r.decision).toMatchObject({ status: "verified", final: false });
-    expect(r.receipt.body.result.final).toBe(false);
+    // The receipt records what was read; the record keeps its status (no change, no notices) until the recheck.
+    expect(r.decision).toMatchObject({ status: "pending", final: false });
+    expect(r.changed).toBe(false);
+    expect(r.receipt.body.result).toMatchObject({ status: "verified", final: false });
     expect(r.receipt.body.limitations.join(" ")).toMatch(/changed while this check ran/);
     const [row] = await sql<{ final: boolean; due: boolean }[]>`select final, next_check_at <= now() as due from commitments where id = ${c.id}`;
     expect(row).toEqual({ final: false, due: true });
+    const [{ n }] = await sql<{ n: number }[]>`select count(*)::int as n from outbox where commitment_id = ${c.id}`;
+    expect(n).toBe(0);
     // The next check, on the new version, settles it.
     expect((await runCheck(c.id, { sql })).decision).toMatchObject({ status: "verified", final: true });
   });

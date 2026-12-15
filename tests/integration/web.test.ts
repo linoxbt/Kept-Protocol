@@ -59,9 +59,12 @@ afterAll(async () => {
 
 /** Sets a fixed-window counter as if `count` hits had already happened in the current window. */
 async function preload(key: string, windowSeconds: number, count: number) {
-  const windowStart = new Date(Math.floor(Date.now() / (windowSeconds * 1000)) * windowSeconds * 1000);
-  await sql`insert into rate_limits (key, window_start, count) values (${key}, ${windowStart}, ${count})
-            on conflict (key, window_start) do update set count = excluded.count`;
+  // Fill this window and the next, so a test that crosses a window boundary still sees the load.
+  const start = Math.floor(Date.now() / (windowSeconds * 1000)) * windowSeconds * 1000;
+  for (const windowStart of [new Date(start), new Date(start + windowSeconds * 1000)]) {
+    await sql`insert into rate_limits (key, window_start, count) values (${key}, ${windowStart}, ${count})
+              on conflict (key, window_start) do update set count = excluded.count`;
+  }
 }
 
 const direct = (claimed: string, peer: string, extra: Record<string, string> = {}) =>
@@ -139,6 +142,13 @@ describe.skipIf(!DB_UP)("web guards", () => {
     expect(err).toBeInstanceOf(ServError);
     expect(err.kind).toBe("budget");
     await sql`delete from serv_calls where id = ${`ksv_web_${run}`}`;
+    // Past 80% of the day's budget, anonymous previews stop; the rest is kept for reviewers.
+    const { env } = await import("@/lib/env");
+    const { spentTodayUsd } = await import("@/services/serv");
+    const reserveCost = env().SERV_DAILY_BUDGET_USD * 0.85 - (await spentTodayUsd(sql));
+    await sql`insert into serv_calls (id, call_site, model_id, prompt_version, prompt_sha256, outcome, est_cost_usd) values (${`ksv_web_r_${run}`}, 'extract', 'm', 'v', 'h', 'ok', ${reserveCost})`;
+    await expect(startPreview({ url, requester: `r4-${run}` }, sql)).rejects.toThrow(/preview budget is used up/);
+    await sql`delete from serv_calls where id = ${`ksv_web_r_${run}`}`;
     process.env.TRYIT_GLOBAL_PER_HOUR = "1";
     await preload("tryit:*", 3600, 1);
     await expect(startPreview({ url, requester: `r3-${run}` }, sql)).rejects.toThrow(/busy/);

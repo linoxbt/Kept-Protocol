@@ -22,7 +22,10 @@ import {
   type ExtractionRow,
 } from "./extractions";
 import { hit } from "./ratelimit";
-import { assertBudget, servAvailable } from "./serv";
+import { assertBudget, servAvailable, spentTodayUsd } from "./serv";
+
+/** Share of the daily SERV budget anonymous previews may use; the remainder is reserved for reviewers. */
+export const ANON_BUDGET_SHARE = 0.8;
 import { ServError } from "@/serv/client";
 import { Invalid } from "./sources";
 import { evaluate } from "./verify";
@@ -66,6 +69,10 @@ export async function startPreview(
   // Refuse before capture: fetching a page (up to 10 MB, several hops) is wasted once SERV is off or the budget is gone.
   if (!servAvailable()) throw new ServError("SERV is not configured (SERV_API_KEY); new extractions are paused, monitoring is unaffected", "not_configured");
   await assertBudget(sql);
+  // Anonymous previews may use at most 80% of the day's SERV budget; the rest is kept for reviewers.
+  const spent = await spentTodayUsd(sql);
+  if (spent >= env().SERV_DAILY_BUDGET_USD * ANON_BUDGET_SHARE)
+    throw new ServError(`today's preview budget is used up ($${spent.toFixed(2)}); try again tomorrow`, "budget");
   const cap = input.url
     ? await fetchSource(input.url)
     : input.text
