@@ -14,6 +14,8 @@ import { limitPeer, PEER_LIMIT_FACTOR } from "@/lib/http";
 import { FixtureServClient, ServError } from "@/serv/client";
 import { MAX_VISITOR_CHECKS, RateLimited, startPreview, storePreviewCheck, type PreviewCheck } from "@/services/preview";
 import { setServClient } from "@/services/serv";
+import { followStatus, resendFollowCode } from "@/services/follow";
+import { createHash } from "node:crypto";
 import { migrate } from "../../scripts/migrate";
 
 const URL = process.env.DATABASE_URL_TEST ?? "postgres://kept@127.0.0.1:5433/kept_test";
@@ -162,5 +164,23 @@ describe.skipIf(!DB_UP)("web guards", () => {
     expect(body).not.toHaveProperty("requester_hash");
     expect(JSON.stringify(body)).not.toContain("secret-requester-hash");
     await sql`delete from extractions where id = ${id}`;
+  });
+
+  it("lets an unverified follow get a new code with its manage token, and refuses once verified (Missing 8)", async () => {
+    const id = `kw_web_${run}`;
+    const token = `kmt_${run}_manage_token`;
+    const sha = (v: string) => createHash("sha256").update(v).digest("hex");
+    await sql`insert into webhooks (id, url, secret, events, follower, active, manage_token_hash, verify_code_hash)
+              values (${id}, 'https://10.0.0.1/hook', 'whsec_test', ${["commitment.status_changed"]}, true, false, ${sha(token)}, ${sha("123456")})`;
+    const r = await resendFollowCode({ id, token }, sql);
+    expect(r.verification_sent).toBe(false);
+    expect(r.error).toMatch(/private address/);
+    const [w] = await sql<{ verify_code_hash: string }[]>`select verify_code_hash from webhooks where id = ${id}`;
+    expect(w.verify_code_hash).not.toBe(sha("123456"));
+    await expect(resendFollowCode({ id, token: "kmt_wrong_token_xx" }, sql)).rejects.toThrow(/not found/);
+    await sql`update webhooks set verified_at = now(), active = true where id = ${id}`;
+    await expect(resendFollowCode({ id, token }, sql)).rejects.toThrow(/already verified/);
+    expect((await followStatus({ id, token }, sql)).verified).toBe(true);
+    await sql`delete from webhooks where id = ${id}`;
   });
 });
