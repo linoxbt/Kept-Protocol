@@ -100,13 +100,30 @@ describe("SERV Graph Sharding route", () => {
     expect(seen[1]).not.toHaveProperty("text");
   });
 
-  it("falls back to the direct route when the graph run fails, and charges the failed run", async () => {
-    const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([new Response("Graph run failed", { status: 502 })]));
+  it("retries a failed graph run once and keeps the graph answer when the retry succeeds", async () => {
+    const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([new Response("Graph run failed", { status: 502 }), ok({ status: "completed", output_text: JSON.stringify(answer) })]), 0);
+    const r = await client.complete(req);
+    expect(r.route).toBe("graph");
+    expect(r.retries).toBe(1);
+    expect(modelIdFor({ model: req.model, response: r })).toBe("gr_abc");
+  });
+
+  it("does not retry a graph that is not found; it falls back at once", async () => {
+    const seen: object[] = [];
+    const client = new GraphRoutingClient(direct, { extract: "gr_gone" }, "k", "https://x.test/v1", 1000, fakeFetch([new Response("Graph not found.", { status: 404 })], seen), 0);
+    const r = await client.complete({ ...req, callSite: "extract" });
+    expect(seen).toHaveLength(1);
+    expect(r.route).toBe("direct");
+    expect(r.graphError).toMatch(/404/);
+  });
+
+  it("falls back to the direct route when the graph run fails twice, and charges both failed runs", async () => {
+    const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([new Response("Graph run failed", { status: 502 }), new Response("Graph run failed", { status: 502 })]), 0);
     const r = await client.complete(req);
     expect(r.route).toBe("direct");
     expect(r.graphId).toBe("gr_abc");
     expect(r.graphError).toMatch(/502/);
-    expect(r.retries).toBe(1);
+    expect(r.retries).toBe(2);
     expect(JSON.parse(r.content!).from).toBe("direct");
     expect(modelIdFor({ model: req.model, response: r })).toBe("gpt-5.4-mini (graph gr_abc fell back)");
   });

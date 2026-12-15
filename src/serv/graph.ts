@@ -126,6 +126,7 @@ export class GraphRoutingClient implements ServClient {
     private readonly baseUrl = "https://inference-api.openserv.ai/v1",
     private readonly timeoutMs = 180_000,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly retryDelayMs = 1500,
   ) {
     this.live = direct.live;
   }
@@ -137,16 +138,25 @@ export class GraphRoutingClient implements ServClient {
   async complete(req: ServRequest): Promise<ServResponse> {
     const graphId = this.graphFor(req.callSite);
     if (!graphId) return { ...(await this.direct.complete(req)), route: "direct" };
-    let graphError: string;
-    try {
-      return await this.runGraph(graphId, req);
-    } catch (e) {
-      if (e instanceof ServError && e.kind === "auth") throw e;
-      graphError = e instanceof Error ? e.message : String(e);
+    let graphError = "";
+    let failedRuns = 0;
+    // A beta graph run can fail transiently ("Graph run failed. Please retry."), so an upstream
+    // failure gets one more try before the step falls back. Other failures fall back at once.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await this.runGraph(graphId, req);
+        return { ...res, retries: res.retries + failedRuns };
+      } catch (e) {
+        if (e instanceof ServError && e.kind === "auth") throw e;
+        graphError = e instanceof Error ? e.message : String(e);
+        failedRuns++;
+        if (!(e instanceof ServError && e.kind === "upstream") || attempt === 1) break;
+        await new Promise((r) => setTimeout(r, this.retryDelayMs));
+      }
     }
     const res = await this.direct.complete(req);
-    // The failed graph run may still have been billed, so it counts as one more retry.
-    return { ...res, retries: res.retries + 1, route: "direct", graphId, graphError };
+    // Failed graph runs may still have been billed, so each counts as one more retry.
+    return { ...res, retries: res.retries + failedRuns, route: "direct", graphId, graphError };
   }
 
   private async post(body: object): Promise<Response> {
