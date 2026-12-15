@@ -1,5 +1,5 @@
 /**
- * Merkle tree over receipt hashes for daily anchoring. Pairs are hashed in sorted order
+ * Merkle tree over receipt hashes for periodic anchoring (see services/anchor.ts for the schedule). Pairs are hashed in sorted order
  * (sha256(min(a,b) || max(a,b))), so a proof is a plain list of sibling hashes with no
  * left/right flags. An odd node is carried up unchanged.
  */

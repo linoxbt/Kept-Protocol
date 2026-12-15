@@ -9,11 +9,22 @@ import { getChain } from "@/chain";
 import type { CommitmentSpec, Evidence, Transfer } from "@/core/types";
 import { db, type Sql } from "@/db/client";
 
-export const MAX_SCAN_BLOCKS_PER_CHECK = BigInt(process.env.KEPT_MAX_SCAN_BLOCKS ?? 3_000_000);
+/**
+ * A positive integer from the environment, or the default: an unset, empty, non-numeric, zero or
+ * negative value never becomes 0 (which would mean "no budget" or "every tick").
+ */
+export function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+export const MAX_SCAN_BLOCKS_PER_CHECK = BigInt(positiveIntEnv("KEPT_MAX_SCAN_BLOCKS", 3_000_000));
 /** Each scan step covers at most this many blocks, and the cursor is saved after every step. */
-const SCAN_STEP = BigInt(process.env.KEPT_SCAN_STEP_BLOCKS ?? 250_000);
+const SCAN_STEP = BigInt(positiveIntEnv("KEPT_SCAN_STEP_BLOCKS", 250_000));
 /** Wall-clock budget per check for scanning; the rest resumes on the next check. */
-export const SCAN_TIME_BUDGET_MS = Number(process.env.KEPT_SCAN_TIME_BUDGET_MS ?? 45_000);
+export const SCAN_TIME_BUDGET_MS = positiveIntEnv("KEPT_SCAN_TIME_BUDGET_MS", 45_000);
 
 export { watchedAddresses } from "@/core/methods";
 import { watchedAddresses } from "@/core/methods";
@@ -56,14 +67,23 @@ async function storeTransfers(sql: Sql, chainId: number, transfers: Transfer[]):
   await sql`insert into transfer_cache ${sql(rows)} on conflict do nothing`;
 }
 
-async function saveCursor(sql: Sql, chainId: number, token: string, addr: string, from: bigint, to: bigint) {
-  await sql`
+/**
+ * Records a scanned range. The cursor must stay ONE contiguous range: a range that neither
+ * overlaps nor touches the stored one is not merged (merging [100,350] into [500,750] would claim
+ * blocks 351-499 were scanned). Its transfers stay cached; the scanner that read it keeps scanning
+ * contiguously from its own range and merges once the two meet.
+ */
+export async function saveCursor(sql: Sql, chainId: number, token: string, addr: string, from: bigint, to: bigint): Promise<boolean> {
+  const rows = await sql`
     insert into scan_cursors (chain_id, token, from_addr, scanned_from, scanned_to)
     values (${chainId}, ${token.toLowerCase()}, ${addr.toLowerCase()}, ${from.toString()}, ${to.toString()})
     on conflict (chain_id, token, from_addr) do update
       set scanned_from = least(scan_cursors.scanned_from, excluded.scanned_from),
           scanned_to = greatest(scan_cursors.scanned_to, excluded.scanned_to),
-          updated_at = now()`;
+          updated_at = now()
+      where excluded.scanned_from <= scan_cursors.scanned_to + 1 and excluded.scanned_to + 1 >= scan_cursors.scanned_from
+    returning 1`;
+  return rows.length > 0;
 }
 
 /**
@@ -119,13 +139,24 @@ async function scanAddress(
   return from <= fromBlock ? (to < target ? to : target) : fromBlock - 1n;
 }
 
-export async function cachedTransfers(sql: Sql, chainId: number, token: string, addrs: string[], fromBlock: bigint, toBlock: bigint): Promise<Transfer[]> {
+export async function cachedTransfers(
+  sql: Sql,
+  chainId: number,
+  token: string,
+  addrs: string[],
+  fromBlock: bigint,
+  toBlock: bigint,
+  time: { from?: number; before?: number } = {},
+): Promise<Transfer[]> {
+  if (!addrs.length) return [];
   const rows = await sql<{ tx_hash: string; log_index: number; token: string; from_addr: string; to_addr: string; amount: string; block_number: string; block_time: string }[]>`
     select tx_hash, log_index, token, from_addr, to_addr, amount::text, block_number::text, block_time::text
     from transfer_cache
     where chain_id = ${chainId} and token = ${token.toLowerCase()}
       and from_addr in ${sql(addrs.map((a) => a.toLowerCase()))}
       and block_number between ${fromBlock.toString()} and ${toBlock.toString()}
+      ${time.from !== undefined ? sql`and block_time >= ${time.from}` : sql``}
+      ${time.before !== undefined ? sql`and block_time < ${time.before}` : sql``}
     order by block_number, log_index`;
   return rows.map((r) => ({
     txHash: r.tx_hash as `0x${string}`,
@@ -139,16 +170,23 @@ export async function cachedTransfers(sql: Sql, chainId: number, token: string, 
   }));
 }
 
-/** Window start block, cached in-process (block times never change). */
+/**
+ * First block of a half-open window [start, …): the first block whose timestamp is >= start, the
+ * same rule the methods apply (`blockTime >= start`). blockAtOrBefore(start) + 1 would skip a block
+ * stamped exactly at the start. Cached in-process (block times never change).
+ */
 const startBlockCache = new Map<string, bigint>();
-async function windowBlock(adapter: ChainAdapter, iso: string): Promise<bigint> {
-  const key = `${adapter.chainId}:${iso}`;
+export async function firstBlockAtOrAfter(adapter: ChainAdapter, ts: number): Promise<bigint> {
+  const key = `${adapter.chainId}:${ts}`;
   const hit = startBlockCache.get(key);
   if (hit !== undefined) return hit;
-  const ts = Math.floor(Date.parse(iso) / 1000);
-  const n = (await adapter.blockAtOrBefore(ts)) + 1n;
+  const n = (await adapter.blockAtOrBefore(ts - 1)) + 1n;
+  if (startBlockCache.size > 10_000) startBlockCache.clear();
   startBlockCache.set(key, n);
   return n;
+}
+async function windowBlock(adapter: ChainAdapter, iso: string): Promise<bigint> {
+  return firstBlockAtOrAfter(adapter, Math.floor(Date.parse(iso) / 1000));
 }
 
 export async function collectEvidence(spec: CommitmentSpec, opts: { sql?: Sql; adapter?: ChainAdapter; includeUnfinalized?: boolean; budgetBlocks?: bigint; timeBudgetMs?: number } = {}): Promise<CollectedEvidence> {

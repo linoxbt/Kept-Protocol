@@ -3,7 +3,7 @@
  * timestamp genesis + n * secondsPerBlock. Nothing is sent to any network.
  */
 import type { Transfer, VestingReads } from "@/core/types";
-import type { BlockRef, ChainAdapter, TransferQuery } from "./adapter";
+import type { BlockRef, ChainAdapter, TransferConfirmation, TransferQuery } from "./adapter";
 
 export class FixtureChain implements ChainAdapter {
   readonly name: string;
@@ -87,16 +87,22 @@ export class FixtureChain implements ChainAdapter {
   async readVesting(contract: `0x${string}`): Promise<VestingReads | null> {
     return this.vesting.get(contract.toLowerCase()) ?? null;
   }
-  async confirmTransfer(t: Transfer): Promise<boolean> {
-    return this.transfers.some(
+  /** Set to make every confirmTransfer call fail like an RPC outage. */
+  failConfirm = false;
+  async confirmTransfer(t: Transfer): Promise<TransferConfirmation> {
+    if (this.failConfirm) return "unavailable";
+    // A finalized head behind the transfer's block is lag, not disagreement.
+    if (t.blockNumber > this.finalized) return "unavailable";
+    const same = this.transfers.some(
       (x) =>
         x.txHash === t.txHash &&
         x.logIndex === t.logIndex &&
         x.amount === t.amount &&
         x.from.toLowerCase() === t.from.toLowerCase() &&
-        x.blockNumber <= this.finalized &&
+        x.blockNumber === t.blockNumber &&
         !this.hidden.has(`${t.txHash}:${t.logIndex}`),
     );
+    return same ? "confirmed" : "mismatch";
   }
   async getCode(): Promise<`0x${string}` | undefined> {
     return "0x";

@@ -14,7 +14,7 @@ import {
   type PublicClient,
 } from "viem";
 import type { Transfer, VestingReads } from "@/core/types";
-import type { BlockRef, ChainAdapter, TransferQuery } from "./adapter";
+import type { BlockRef, ChainAdapter, TransferConfirmation, TransferQuery } from "./adapter";
 
 export const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, address indexed to, uint256 value)");
 export const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -240,7 +240,8 @@ export class EvmAdapter implements ChainAdapter {
     ]);
     if (start === null || duration === null) return null;
     // VestingWalletCliff returns an absolute timestamp from cliff(); store it relative to start.
-    const cliffRel = cliff === null ? null : cliff > start ? Number(cliff - start) : Number(cliff);
+    // cliff() == start is a zero cliff (absolute), not a duration of `start` seconds.
+    const cliffRel = cliff === null ? null : cliffRelative(cliff, start);
     return {
       start: Number(start),
       duration: Number(duration),
@@ -250,25 +251,24 @@ export class EvmAdapter implements ChainAdapter {
     };
   }
 
-  async confirmTransfer(t: Transfer): Promise<boolean> {
-    const [receipt, finalized] = await Promise.all([
-      this.client.getTransactionReceipt({ hash: t.txHash }).catch(() => null),
-      this.finalizedBlock(),
-    ]);
-    if (!receipt || receipt.status !== "success" || receipt.blockNumber > finalized.number) return false;
-    const log = receipt.logs.find((l) => l.logIndex === t.logIndex);
-    if (!log || log.address.toLowerCase() !== t.token.toLowerCase() || log.topics[0] !== TRANSFER_TOPIC) return false;
+  async confirmTransfer(t: Transfer): Promise<TransferConfirmation> {
+    let finalized: BlockRef;
     try {
-      const d = decodeEventLog({ abi: [TRANSFER_EVENT], data: log.data, topics: log.topics });
-      return (
-        d.args.from.toLowerCase() === t.from.toLowerCase() &&
-        d.args.to.toLowerCase() === t.to.toLowerCase() &&
-        d.args.value === t.amount &&
-        receipt.blockNumber === t.blockNumber
-      );
+      finalized = await this.finalizedBlock();
     } catch {
-      return false;
+      return "unavailable";
     }
+    // This provider's finalized head has not reached the transfer yet: lag, not disagreement.
+    if (finalized.number < t.blockNumber) return "unavailable";
+    let receipt: Awaited<ReturnType<PublicClient["getTransactionReceipt"]>>;
+    try {
+      receipt = await this.client.getTransactionReceipt({ hash: t.txHash });
+    } catch (e) {
+      // Only a definite "no such transaction" at a finalized height is a disagreement.
+      const name = (e as { name?: string })?.name ?? "";
+      return name === "TransactionReceiptNotFoundError" || name === "TransactionNotFoundError" ? "mismatch" : "unavailable";
+    }
+    return matchReceiptLog(receipt, t, finalized.number);
   }
 
   async tokenOwner(token: `0x${string}`): Promise<`0x${string}` | null> {
@@ -279,6 +279,30 @@ export class EvmAdapter implements ChainAdapter {
 
   getCode(address: `0x${string}`) {
     return this.client.getCode({ address });
+  }
+}
+
+/** VestingWalletCliff's cliff() is absolute; anything at or after start is made relative to it. */
+export function cliffRelative(cliff: bigint, start: bigint): number {
+  return Number(cliff >= start ? cliff - start : cliff);
+}
+
+/** Compares a transaction receipt's log with the transfer it should prove. Pure, for tests. */
+export function matchReceiptLog(
+  receipt: { status: string; blockNumber: bigint; logs: readonly { logIndex: number | null; address: string; topics: readonly `0x${string}`[]; data: `0x${string}` }[] },
+  t: Transfer,
+  finalizedNumber: bigint,
+): TransferConfirmation {
+  if (receipt.blockNumber > finalizedNumber) return "unavailable";
+  if (receipt.status !== "success" || receipt.blockNumber !== t.blockNumber) return "mismatch";
+  const log = receipt.logs.find((l) => l.logIndex === t.logIndex);
+  if (!log || log.address.toLowerCase() !== t.token.toLowerCase() || log.topics[0] !== TRANSFER_TOPIC) return "mismatch";
+  try {
+    const d = decodeEventLog({ abi: [TRANSFER_EVENT], data: log.data, topics: log.topics as [`0x${string}`, ...`0x${string}`[]] });
+    const same = d.args.from.toLowerCase() === t.from.toLowerCase() && d.args.to.toLowerCase() === t.to.toLowerCase() && d.args.value === t.amount;
+    return same ? "confirmed" : "mismatch";
+  } catch {
+    return "mismatch";
   }
 }
 
