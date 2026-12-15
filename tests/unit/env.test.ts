@@ -141,10 +141,12 @@ describe("live demo opt-in", () => {
     expect(demoEnabled()).toBe(true);
   });
 
-  it("defaults to the anchoring chain, and an empty DEMO_CHAIN_ID is not chain 0", () => {
-    process.env.ANCHOR_CHAIN_ID = "84532";
+  it("defaults to Base Sepolia (as npm run demo does), and an empty DEMO_CHAIN_ID is not chain 0", async () => {
+    process.env.ANCHOR_CHAIN_ID = "8453";
     process.env.DEMO_CHAIN_ID = "";
     expect(demoChainId()).toBe(84532);
+    const script = (await import("node:fs")).readFileSync("scripts/demo.ts", "utf8");
+    expect(script).toMatch(/DEMO_CHAIN_ID\?\.trim\(\) \|\| 84532/);
     process.env.DEMO_CHAIN_ID = "8453";
     resetEnvCache();
     expect(demoChainId()).toBe(8453);

@@ -13,7 +13,8 @@
  *
  * Off by default: it deploys a token and sends transactions with the operator key, which spends real
  * ETH on Base mainnet, so it runs only when KEPT_DEMO_AUTO=1 and the operator is funded on
- * DEMO_CHAIN_ID (default: the anchoring chain). It shares the anchoring run's advisory lock, because
+ * DEMO_CHAIN_ID (default: Base Sepolia, 84532, the same default as `npm run demo`; set 8453 for Base
+ * mainnet). Once started, a demo stays on the chain recorded in its state. It shares the anchoring run's advisory lock, because
  * both sign with the same operator key and must not race for its nonce. Nothing here touches any
  * address other than Kept's own.
  */
@@ -57,13 +58,14 @@ export function demoEnabled(): boolean {
   return env().KEPT_DEMO_AUTO;
 }
 
+/** Base Sepolia unless DEMO_CHAIN_ID says otherwise (the same default as scripts/demo.ts). */
+export const DEFAULT_DEMO_CHAIN_ID = 84532;
+
 export function demoChainId(): number {
-  const e = env();
-  return e.DEMO_CHAIN_ID ?? e.ANCHOR_CHAIN_ID;
+  return env().DEMO_CHAIN_ID ?? DEFAULT_DEMO_CHAIN_ID;
 }
 
-function demoChain() {
-  const chainId = demoChainId();
+function demoChain(chainId: number = demoChainId()) {
   if (chainId === 8453) return { chainId, chain: base, rpc: env().BASE_RPC_URL };
   if (chainId === 84532) return { chainId, chain: baseSepolia, rpc: env().BASE_SEPOLIA_RPC_URL };
   throw new Error(`demo not supported on chain ${chainId}`);
@@ -122,7 +124,8 @@ export async function advanceDemo(sql: Sql = db()): Promise<{ stage: string; det
 }
 
 async function step(sql: Sql, key: Hex, state: DemoState | null): Promise<{ stage: string; detail?: string }> {
-  const { chainId, chain, rpc } = demoChain();
+  // A demo already under way stays on the chain it started on, whatever the setting says now.
+  const { chainId, chain, rpc } = demoChain(state?.chain_id ?? demoChainId());
   const pub = createPublicClient({ chain, transport: http(rpc) });
   const operator = privateKeyToAccount(key);
 

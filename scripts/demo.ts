@@ -16,9 +16,11 @@ import { createPublicClient, createWalletClient, getAddress, http, parseEther, p
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { base, baseSepolia } from "viem/chains";
 
-const chainId = Number(process.env.DEMO_CHAIN_ID ?? 84532);
+// Base Sepolia by default, the same as the worker's live demo (src/services/demo.ts). Blank counts as unset.
+const chainId = Number(process.env.DEMO_CHAIN_ID?.trim() || 84532);
+if (chainId !== 8453 && chainId !== 84532) throw new Error(`DEMO_CHAIN_ID must be 8453 (Base) or 84532 (Base Sepolia), not ${process.env.DEMO_CHAIN_ID}`);
 const chain = chainId === 8453 ? base : baseSepolia;
-const rpc = process.env.DEMO_RPC_URL ?? (chainId === 8453 ? "https://mainnet.base.org" : "https://sepolia.base.org");
+const rpc = process.env.DEMO_RPC_URL?.trim() || (chainId === 8453 ? "https://mainnet.base.org" : "https://sepolia.base.org");
 const pub = createPublicClient({ chain, transport: http(rpc) });
 const SLUG = "kept-demo-labs";
 
@@ -68,7 +70,7 @@ async function deploy() {
   const hash = await wallet.deployContract({ abi, bytecode, args: [team.address, parseUnits("15000000", 18), deployer.address, parseUnits("85000000", 18)] });
   const receipt = await pub.waitForTransactionReceipt({ hash });
   if (!receipt.contractAddress) throw new Error("deployment failed");
-  const gas = await wallet.sendTransaction({ to: team.address, value: parseEther(process.env.DEMO_TEAM_GAS_ETH ?? "0.0002") });
+  const gas = await wallet.sendTransaction({ to: team.address, value: parseEther(process.env.DEMO_TEAM_GAS_ETH?.trim() || "0.0002") });
   await pub.waitForTransactionReceipt({ hash: gas });
   console.log(`\nKDEMO deployed at ${receipt.contractAddress} (tx ${hash})\nteam wallet ${team.address} funded with gas\n`);
   console.log("Add to your environment:");
@@ -83,7 +85,7 @@ async function seed() {
   const sql = db();
   const token = getAddress(need("DEMO_TOKEN_ADDRESS"));
   const team = privateKeyToAccount(need("DEMO_TEAM_KEY") as Hex).address;
-  const start = process.env.DEMO_LOCK_START ?? today();
+  const start = process.env.DEMO_LOCK_START?.trim() || today();
   const base = (process.env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, "");
   const body = page(team, token, start, null);
   await sql`insert into demo_pages (slug, title, body) values (${SLUG}, 'Kept Demo Labs — tokenomics', ${body})
@@ -146,7 +148,7 @@ async function rewrite() {
   const sql = db();
   const token = getAddress(need("DEMO_TOKEN_ADDRESS"));
   const team = privateKeyToAccount(need("DEMO_TEAM_KEY") as Hex).address;
-  const start = process.env.DEMO_LOCK_START ?? today();
+  const start = process.env.DEMO_LOCK_START?.trim() || today();
   await sql`update demo_pages set body = ${page(team, token, start, "5,000,000")}, updated_at = now() where slug = ${SLUG}`;
   console.log("demo page rewritten: the allowance is now 5,000,000 KDEMO. Re-capture the source from the admin console (or wait for the watcher) to see the diff and the retroactive-revision flag.");
   await closeDb();
