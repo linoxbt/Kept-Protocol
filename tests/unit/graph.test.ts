@@ -3,7 +3,7 @@ import { FixtureServClient, ServError, type ServRequest } from "@/serv/client";
 import { GraphRoutingClient, graphIdsFromEnv, graphInput, graphRequestBody, parseGraphResponse, unfence } from "@/serv/graph";
 import { LOCATE_PROMPT } from "@/serv/prompts";
 import { LOCATE_JSON_SCHEMA } from "@/serv/schemas";
-import { modelIdFor } from "@/services/serv";
+import { modelIdFor, routeOf } from "@/services/serv";
 
 const req: ServRequest = {
   callSite: "locate",
@@ -114,5 +114,12 @@ describe("SERV Graph Sharding route", () => {
   it("does not fall back on a rejected key", async () => {
     const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([new Response("", { status: 401 })]));
     await expect(client.complete(req)).rejects.toBeInstanceOf(ServError);
+  });
+
+  it("reads the route back from a stored model_id, for the public preview page", () => {
+    const fell = modelIdFor({ model: "gpt-5.4-mini", response: { route: "direct", graphId: "gr_abc" } as never });
+    expect(routeOf({ call_site: "locate", model_id: fell, calls: 2 })).toEqual({ call_site: "locate", route: "fallback", graph_id: "gr_abc", model: "gpt-5.4-mini", calls: 2 });
+    expect(routeOf({ call_site: "extract", model_id: "gr_f93e", calls: 1 })).toMatchObject({ route: "graph", graph_id: "gr_f93e" });
+    expect(routeOf({ call_site: "classify", model_id: "gpt-5.4-mini", calls: 2 })).toMatchObject({ route: "direct", graph_id: null });
   });
 });

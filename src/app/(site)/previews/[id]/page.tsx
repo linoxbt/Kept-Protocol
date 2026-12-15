@@ -15,6 +15,7 @@ import { FLAG_HELP, getPublicPreview } from "@/services/previews";
 
 import type { Metadata } from "next";
 import { hostOf, previewShare } from "@/services/share";
+import { servRoutesFor, type ServRoute } from "@/services/serv";
 
 // Unreviewed AI readings of real projects' pages: never offered to search engines as facts.
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
@@ -119,6 +120,43 @@ function checkability(d: Draft): string {
   return "Not in this release: there is no verification method for this kind of promise.";
 }
 
+const STEP: Record<string, { n: string; label: string; what: string }> = {
+  locate: { n: "1", label: "Locate", what: "found and quoted each promise" },
+  extract: { n: "2", label: "Extract", what: "turned each quote into fields" },
+  classify: { n: "3", label: "Classify", what: "decided, twice per promise, how it could be checked" },
+};
+
+/** Which SERV route answered each step, from the metered calls: proof of what Graph Sharding ran. */
+function ServRoutes({ routes }: { routes: ServRoute[] }) {
+  const sites = ["locate", "extract", "classify"].filter((s) => routes.some((r) => r.call_site === s));
+  return (
+    <section className="mb-10" aria-labelledby="serv-routes">
+      <h2 id="serv-routes" className="label mb-3">How SERV answered</h2>
+      <ol className="grid sm:grid-cols-3 gap-px bg-line border border-line">
+        {sites.map((site) => (
+          <li key={site} className="bg-panel p-4 text-sm [&>*]:min-w-0">
+            <p className="label mb-1">{STEP[site].n} · {STEP[site].label}</p>
+            <p className="text-muted mb-2">{STEP[site].what}</p>
+            {routes.filter((r) => r.call_site === site).map((r) => (
+              <p key={`${r.route}-${r.model}`} className="mono text-xs [overflow-wrap:anywhere]">
+                {r.route === "graph" ? (
+                  <span className="text-verified">Graph {r.graph_id}</span>
+                ) : r.route === "fallback" ? (
+                  <span className="text-atrisk">Graph {r.graph_id} failed, SERV Reasoning ({r.model}) answered</span>
+                ) : (
+                  <span className="text-muted">SERV Reasoning ({r.model})</span>
+                )}
+                {" "}· {r.calls} {r.calls === 1 ? "call" : "calls"}
+              </p>
+            ))}
+          </li>
+        ))}
+      </ol>
+      <p className="text-xs text-muted mt-2">Read from Kept&apos;s metering of every SERV call. Whichever route answered, Kept&apos;s code checked the answer the same way.</p>
+    </section>
+  );
+}
+
 const isAddress = (a: string) => /^0x[0-9a-fA-F]{40}$/.test(a);
 
 async function Preview({ params }: { params: Promise<{ id: string }> }) {
@@ -138,6 +176,7 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
   const checkable = drafts.filter((d) => METHOD[d.classification?.method_id ?? "none"]);
   const ready = drafts.filter((d) => verdict(d).label === "Ready to check");
   const site = host(ex.preview_url);
+  const routes = ex.status === "running" ? [] : await servRoutesFor(ex.id).catch(() => [] as ServRoute[]);
 
   return (
     <div className="max-w-5xl">
@@ -166,6 +205,8 @@ async function Preview({ params }: { params: Promise<{ id: string }> }) {
           it is not monitored, and nothing here is a verdict about the project.
         </p>
       </div>
+
+      {routes.length > 0 && <ServRoutes routes={routes} />}
 
       {ex.status === "running" ? (
         <section className="panel p-8 mb-10" aria-live="polite">

@@ -109,6 +109,33 @@ export function budgetedDeps(extractionId: string | null, sql: Sql = db()) {
   return { meter: meterFor(extractionId, sql), reserve: (req: ServRequest) => reserveServCall(req, sql) };
 }
 
+export interface ServRoute {
+  call_site: string;
+  /** "graph" when a SERV Graph Sharding graph answered, "fallback" when its run failed, "direct" otherwise. */
+  route: "graph" | "fallback" | "direct";
+  /** The graph id that answered or failed, when there is one. */
+  graph_id: string | null;
+  model: string;
+  calls: number;
+}
+
+/** Which SERV route answered each step of one extraction, read from its metered calls. */
+export async function servRoutesFor(extractionId: string, sql: Sql = db()): Promise<ServRoute[]> {
+  const rows = await sql<{ call_site: string; model_id: string; calls: number }[]>`
+    select call_site, model_id, count(*)::int as calls from serv_calls where extraction_id = ${extractionId}
+    group by call_site, model_id order by min(created_at)`;
+  return rows.map(routeOf);
+}
+
+/** Reads the route back out of a stored model_id (see modelIdFor). Exported for tests. */
+export function routeOf(r: { call_site: string; model_id: string; calls: number }): ServRoute {
+  if (r.model_id.startsWith("gr_")) return { call_site: r.call_site, route: "graph", graph_id: r.model_id, model: r.model_id, calls: r.calls };
+  const m = r.model_id.match(/^(.*) \(graph (gr_[A-Za-z0-9_-]+) fell back\)$/);
+  if (m) return { call_site: r.call_site, route: "fallback", graph_id: m[2], model: m[1], calls: r.calls };
+  return { call_site: r.call_site, route: "direct", graph_id: null, model: r.model_id, calls: r.calls };
+}
+
+
 export interface ServStats {
   calls: number;
   commitments: number;
