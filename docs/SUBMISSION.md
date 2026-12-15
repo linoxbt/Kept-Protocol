@@ -4,10 +4,42 @@
 **Live app:** https://kept-protocol.netlify.app
 **Demo video:** [`docs/kept-film.mp4`](kept-film.mp4) (3:16, narrated motion film)
 **Repository:** https://github.com/linoxbt/Kept-Protocol (MIT)
-**Live demo record (Base mainnet):** https://kept-protocol.netlify.app/commitments/kc_01M7APJDJ4CX04CKD65F9NYQGK
+**Main-round demo record (Base mainnet, original deployment):** https://kept-web-production-ef47f9ac.up.railway.app/commitments/kc_01M7APJDJ4CX04CKD65F9NYQGK
 **Agent API (x402, Base mainnet USDC):** `GET https://kept-protocol.netlify.app/api/v1/agent/commitments?chain_id=8453&token=0x…`
 
 Built from scratch during the hackathon (first commit 12 November 2026).
+
+---
+
+## Expansion Round: Kept on SERV Graph Sharding
+
+Kept's three reading steps run as three SERV Graph Sharding graphs, each built in console.openserv.ai
+from a plain-language prompt in [`graphs/`](../graphs) and called by id:
+
+| Step | Graph | What runs where |
+|---|---|---|
+| Locate the promises in a page | kept-locate `gr_7c2ec3a0313b9161` | code splits sentences and quotes them verbatim; one decision picks the category |
+| Turn one promise into fields | kept-extract `gr_f93e00d38f918acb` (9 nodes: 3 script, 4 decision, 2 agent) | code pulls numbers, dates and 0x addresses; decisions pick category, comparator, unit and address roles; one agent writes the one-sentence summary |
+| Decide how it can be verified | kept-classify `gr_98e0f972b8c38c17` | one decision applies a fixed 10-rule policy (R1–R10) |
+
+**The graphs read; Kept's code still judges.** Every graph answer goes through the same strict schema,
+the exact-substring check on every quote, grounding of every number, date and address against the
+source, the rule-based classifier, and two classify runs that must agree. Whether a promise was kept
+is decided only by code on finalized Base blocks. If a graph run fails, that one step falls back to
+SERV Reasoning and is recorded as a fallback, never counted as a graph answer.
+
+**Proof on every page.** Each preview shows a "How SERV answered" panel, read from Kept's metering
+of every SERV call: which graph answered each step, or that a graph failed and SERV Reasoning
+answered instead. Live example:
+https://kept-protocol.netlify.app/previews/kx_01M9XK0DS5Z9CD3JZ7SN0729BX (extract and classify
+answered by their graphs: token lock, at most 15,000,000 KTT, 2026-03-01 to 2027-03-01, team wallet,
+classified `direct` with `erc20_outflow_v1`).
+
+How a graph is called: `src/serv/graph.ts`, a `POST /v1/responses` with the `gr_` id as the model and
+the step's input as one JSON object in `instructions` (`{"SOURCE"}`, `{"EXCERPT", "CONTEXT", "PROJECT"}`,
+or the JSON draft). Screenshot: [`docs/screens/graph-routes.png`](screens/graph-routes.png).
+
+**Live app (Graph Sharding deployment):** https://kept-protocol.netlify.app
 
 ---
 
