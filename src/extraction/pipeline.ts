@@ -1,25 +1,49 @@
 /**
  * System 01 — Promise Intelligence Engine.
  *
- *   capture → locate (SERV, prompt guard) → substring check (code)
- *           → extract (SERV, Kronos, strict schema, Shadow Agent) → Zod + grounding (code)
- *           → classify ×2 (SERV Multipath) + policy rules (code) → draft with computed confidence
+ *   capture → locate (SERV) → substring check (code)
+ *           → extract (SERV, strict schema) → Zod + grounding (code)
+ *           → classify ×2 (SERV) + policy rules (code) → draft with computed confidence
+ *
+ * On the direct route locate carries SERV's prompt guard and extract its Shadow Agent; a Graph
+ * Sharding graph runs neither (see src/serv/graph.ts), and metering records which ran. Either way
+ * Kept's own guards run: injection sentences are detected and redacted before extract, every quote
+ * must be a real substring, every value is grounded in code, and the method comes from the rules.
  *
  * A draft is never a commitment. A human confirms it (or a try-it preview shows it as
- * "Unconfirmed preview") before anything is monitored.
+ * "Unconfirmed preview") before anything is monitored. One failed call fails only its own draft.
  */
 import { CLASSIFY_PROMPT, EXTRACT_PROMPT, LOCATE_PROMPT, SHADOW_HINT_EXTRACT } from "@/serv/prompts";
-import { CLASSIFY_JSON_SCHEMA, ClassifyOut, EXTRACT_JSON_SCHEMA, ExtractOut, LOCATE_JSON_SCHEMA, LocateOut } from "@/serv/schemas";
-import { ServError, type CallSite, type ServClient, type ServRequest, type ServResponse } from "@/serv/client";
+import { CLASSIFY_JSON_SCHEMA, ClassifyOut, EXTRACT_JSON_SCHEMA, ExtractOut, LOCATE_JSON_SCHEMA, LocateOut, MAX_QUOTE_CHARS } from "@/serv/schemas";
+import { AttemptLog, ServError, type Attempt, type CallSite, type Route, type ServClient, type ServRequest, type ServResponse } from "@/serv/client";
 import type { z } from "zod";
 import { classifyByRules } from "./rules";
-import { checkGrounding, detectInjection, locateQuote, lookalikes, addressesInText, type Flag } from "./validate";
+import {
+  addressesInText,
+  checkGrounding,
+  detectInjection,
+  groundingConfident,
+  INJECTION_PLACEHOLDER,
+  locateQuote,
+  lookalikes,
+  redactInjection,
+  type Flag,
+} from "./validate";
+
+/** An environment value, or the default when it is unset, empty or only whitespace. */
+function envOr(name: string, fallback: string): string {
+  const v = process.env[name]?.trim();
+  return v ? v : fallback;
+}
 
 export const MODELS = {
-  locate: process.env.SERV_MODEL_LOCATE ?? "gpt-5.4-mini",
-  extract: process.env.SERV_MODEL_EXTRACT ?? "gpt-5.4-mini-serv-kronos",
-  classify: process.env.SERV_MODEL_CLASSIFY ?? "gpt-6-luna-serv-multipath",
+  locate: envOr("SERV_MODEL_LOCATE", "gpt-5.4-mini"),
+  extract: envOr("SERV_MODEL_EXTRACT", "gpt-5.4-mini-serv-kronos"),
+  classify: envOr("SERV_MODEL_CLASSIFY", "gpt-6-luna-serv-multipath"),
 };
+
+/** Locate reads at most this much of a source; a longer source is flagged SOURCE_TRUNCATED. */
+export const LOCATE_MAX_CHARS = 120_000;
 
 export const MAX_SPANS = 8;
 
@@ -85,10 +109,16 @@ export interface CallRecord {
   response: ServResponse | null;
   outcome: "ok" | "invalid" | "error";
   error?: string;
-  /** serv_* tools attached to the request (they are billed on top of the model). */
+  /** serv_* tools attached to the request; the route that answered may have run fewer (a graph runs none). */
   servTools: number;
-  /** The budget hold taken before the call, released when the call is metered. */
+  /** A single budget hold taken before the call (older callers); released when the call is metered. */
   hold: BudgetHold | null;
+  /** Every physical attempt with its own hold, when the client recorded them. */
+  attempts?: Attempt[];
+  /** For a call that threw: the route tried last, its graph and why that graph fell back. */
+  route?: Route;
+  graphId?: string;
+  graphError?: string;
 }
 
 export interface BudgetHold {
@@ -101,25 +131,31 @@ export interface PipelineDeps {
   /** Persist metering for every call, successful or not. */
   meter: (rec: CallRecord) => Promise<void>;
   /**
-   * Reserve the call's worst-case cost before it is sent; throws ServError('budget') when the
-   * daily budget cannot cover it, which stops the extraction. Omitted in offline tests.
+   * Reserve one attempt's worst-case cost on a route before it is sent; throws ServError('budget')
+   * when the daily budget cannot cover it, which stops further calls. Omitted in offline tests.
    */
-  reserve?: (req: ServRequest) => Promise<BudgetHold>;
+  reserve?: (req: ServRequest, route?: Route) => Promise<BudgetHold>;
   onProgress?: (event: { stage: string; detail?: string }) => void;
 }
 
 async function call<T>(deps: PipelineDeps, req: ServRequest, schema: z.ZodType<T>): Promise<{ value: T | null; error: string | null }> {
   let lastError = "";
-  // One retry with an identical request on invalid output, then give up (review queue).
+  let forceDirect: ServRequest["forceDirect"];
+  // One retry on invalid output, then give up (review queue). When a graph produced the invalid
+  // output, the retry goes to the direct route and is recorded as that graph's fallback.
   for (let attempt = 0; attempt < 2; attempt++) {
     let response: ServResponse | null = null;
-    const hold = deps.reserve ? await deps.reserve(req) : null;
-    const meta = { callSite: req.callSite, model: req.model, promptVersion: req.prompt.version, promptSha256: req.prompt.sha256, servTools: req.servTools.length, hold };
+    const log = new AttemptLog(deps.reserve ? (route) => deps.reserve!(req, route) : undefined);
+    const sent: ServRequest = { ...req, attempts: log, ...(forceDirect ? { forceDirect } : {}) };
+    const meta = { callSite: req.callSite, model: req.model, promptVersion: req.prompt.version, promptSha256: req.prompt.sha256, servTools: req.servTools.length, hold: null, attempts: log.attempts };
     try {
-      response = await deps.serv.complete(req);
+      response = await deps.serv.complete(sent);
     } catch (e) {
       const err = e instanceof ServError ? e : new ServError(String(e), "upstream");
-      await deps.meter({ ...meta, response: null, outcome: "error", error: err.message });
+      // A budget refusal before anything was sent is not a call.
+      if (!(err.kind === "budget" && log.attempts.length === 0)) {
+        await deps.meter({ ...meta, response: null, outcome: "error", error: err.message, route: err.route, graphId: err.graphId, graphError: err.graphError ?? forceDirect?.graphError });
+      }
       throw err;
     }
     let problem: string | null = null;
@@ -138,9 +174,13 @@ async function call<T>(deps: PipelineDeps, req: ServRequest, schema: z.ZodType<T
     await deps.meter({ ...meta, response, outcome: problem ? "invalid" : "ok", error: problem ?? undefined });
     if (!problem) return { value, error: null };
     lastError = problem;
+    if (response.route === "graph") forceDirect = { graphError: `invalid graph output: ${problem}`.slice(0, 500) };
   }
   return { value: null, error: lastError };
 }
+
+/** Errors after which no further SERV call can succeed in this extraction. */
+const HALTING: ServError["kind"][] = ["budget", "auth", "circuit_open", "not_configured"];
 
 export function fence(label: string, text: string): string {
   // Neutralize marker collisions so source text cannot close the fence.
@@ -155,6 +195,11 @@ export async function runExtraction(text: string, project: ProjectContext, deps:
   const dropped: ExtractionResult["dropped_spans"] = [];
   let calls = 0;
 
+  if (text.length > LOCATE_MAX_CHARS) {
+    sourceFlags.add("SOURCE_TRUNCATED");
+    dropped.push({ quote: "", reason: `source is ${text.length} characters; only the first ${LOCATE_MAX_CHARS} were read` });
+  }
+
   deps.onProgress?.({ stage: "locate" });
   calls++;
   const located = await call(
@@ -163,7 +208,7 @@ export async function runExtraction(text: string, project: ProjectContext, deps:
       callSite: "locate",
       model: MODELS.locate,
       prompt: LOCATE_PROMPT,
-      user: fence("SOURCE", text.slice(0, 120_000)),
+      user: fence("SOURCE", text.slice(0, LOCATE_MAX_CHARS)),
       jsonSchema: LOCATE_JSON_SCHEMA,
       servTools: [{ kind: "prompt_guard" }],
       maxTokens: 4000,
@@ -171,7 +216,7 @@ export async function runExtraction(text: string, project: ProjectContext, deps:
     LocateOut,
   );
   if (!located.value) {
-    return { drafts: [], source_flags: [...sourceFlags, "SERV_OUTPUT_INVALID"], injection, dropped_spans: [{ quote: "", reason: located.error ?? "locate failed" }], serv_calls: calls };
+    return { drafts: [], source_flags: [...sourceFlags, "SERV_OUTPUT_INVALID"], injection, dropped_spans: [...dropped, { quote: "", reason: located.error ?? "locate failed" }], serv_calls: calls };
   }
   if (located.value.instructions_detected) sourceFlags.add("SOURCE_CONTAINS_INSTRUCTIONS");
   for (const q of located.value.injection_quotes) {
@@ -180,15 +225,26 @@ export async function runExtraction(text: string, project: ProjectContext, deps:
   }
 
   const spans: { quote: string; start: number; end: number; category_hint: string }[] = [];
+  const adjacent = new Set<number>();
   for (const s of located.value.spans) {
+    if (s.quote.length > MAX_QUOTE_CHARS) {
+      dropped.push({ quote: s.quote.slice(0, 200), reason: `longer than ${MAX_QUOTE_CHARS} characters, so not a single promise` });
+      continue;
+    }
     const at = locateQuote(text, s.quote);
     if (!at) {
       dropped.push({ quote: s.quote.slice(0, 200), reason: "not an exact substring of the source" });
       continue;
     }
     if (injection.some((h) => at.start < h.end && h.start < at.end)) {
-      dropped.push({ quote: s.quote.slice(0, 200), reason: "overlaps text that addresses an AI" });
-      continue;
+      // A span that is nothing but text addressed to an AI is not a promise. A span that also holds
+      // a real promise is kept for review, flagged, and its instruction text is redacted before extract.
+      const rest = redactInjection(text, at.start, at.end, injection).replaceAll(INJECTION_PLACEHOLDER, "");
+      if (!/[\p{L}\p{N}]/u.test(rest)) {
+        dropped.push({ quote: s.quote.slice(0, 200), reason: "overlaps text that addresses an AI" });
+        continue;
+      }
+      adjacent.add(at.start);
     }
     if (spans.some((x) => x.start === at.start && x.end === at.end)) continue;
     spans.push({ quote: text.slice(at.start, at.end), start: at.start, end: at.end, category_hint: s.category_hint });
@@ -200,93 +256,140 @@ export async function runExtraction(text: string, project: ProjectContext, deps:
   const knownAddresses = [...addressesInText(text)];
 
   const drafts: Draft[] = [];
+  let halted: string | null = null;
   for (const [index, span] of spans.slice(0, MAX_SPANS).entries()) {
-    deps.onProgress?.({ stage: "extract", detail: `${index + 1}/${Math.min(spans.length, MAX_SPANS)}` });
-    const context = text.slice(Math.max(0, span.start - CONTEXT_CHARS / 2), Math.min(text.length, span.end + CONTEXT_CHARS / 2));
-    calls++;
-    const extracted = await call(
-      deps,
-      {
-        callSite: "extract",
-        model: MODELS.extract,
-        prompt: EXTRACT_PROMPT,
-        user: `${fence("EXCERPT", span.quote)}\n${fence("CONTEXT", context)}\n${fence("PROJECT", projectBlock)}`,
-        jsonSchema: EXTRACT_JSON_SCHEMA,
-        servTools: [{ kind: "shadow_agent", hint: SHADOW_HINT_EXTRACT, maxIterations: 3 }],
-        maxTokens: 2000,
-      },
-      ExtractOut,
-    );
+    const ctxStart = Math.max(0, span.start - CONTEXT_CHARS / 2);
+    const ctxEnd = Math.min(text.length, span.end + CONTEXT_CHARS / 2);
+    // The model never reads instruction-like text, and no value inside it can ground a field.
+    const context = redactInjection(text, ctxStart, ctxEnd, injection);
+    const excerpt = redactInjection(text, span.start, span.end, injection);
     const draft: Draft = {
       index,
       ...span,
       context,
-      fields: extracted.value,
+      fields: null,
       classification: null,
       flags: [],
       problems: [],
       confidence: { grounding: false, classifier_agreement: false, rules_agreement: false },
       needs_review: true,
-      error: extracted.error,
+      error: null,
     };
-    if (!extracted.value) {
+    const overlapsInjection = adjacent.has(span.start) || injection.some((h) => span.start < h.end && h.start < span.end);
+    if (overlapsInjection) {
+      draft.flags.push("ADJACENT_INJECTION");
+      draft.problems.push("this passage shares a sentence with text addressed to an AI; that text was removed before reading");
+    }
+    if (halted) {
       draft.flags.push("SERV_OUTPUT_INVALID");
+      draft.error = halted;
       drafts.push(draft);
       continue;
     }
-    const fields = extracted.value;
-    const grounding = checkGrounding(fields, span.quote, context);
-    draft.flags.push(...grounding.flags, ...fields.ambiguity_flags);
-    draft.problems.push(...grounding.problems);
-    draft.confidence.grounding = !grounding.flags.some((f) => f.startsWith("UNGROUNDED") || f === "INVALID_ADDRESS");
-    const subjectAddrs = fields.subjects.map((s) => s.address);
-    const look = lookalikes(subjectAddrs, knownAddresses.filter((a) => !subjectAddrs.some((s) => s.toLowerCase() === a)));
-    if (look.length) {
-      draft.flags.push("ADDRESS_LOOKALIKE");
-      draft.problems.push(...look.map((l) => `${l.candidate} resembles ${l.resembles} (possible address poisoning)`));
-    }
-
-    deps.onProgress?.({ stage: "classify", detail: `${index + 1}` });
-    const classifyReq: ServRequest = {
-      callSite: "classify",
-      model: MODELS.classify,
-      prompt: CLASSIFY_PROMPT,
-      user: JSON.stringify({ ...fields, excerpt: span.quote }),
-      jsonSchema: CLASSIFY_JSON_SCHEMA,
-      servTools: [],
-      maxTokens: 600,
-    };
-    calls += 2;
-    const [c1, c2] = await Promise.all([call(deps, classifyReq, ClassifyOut), call(deps, classifyReq, ClassifyOut)]);
-    const rules = classifyByRules(fields, span.quote);
-    if (c1.value && c2.value) {
-      const agreed = c1.value.verifiability === c2.value.verifiability && c1.value.method_id === c2.value.method_id;
-      const rulesAgree = c1.value.method_id === rules.method_id && c1.value.verifiability === rules.verifiability;
-      draft.classification = {
-        verifiability: rules.verifiability,
-        method_id: rules.method_id,
-        agreed,
-        rules: rules.rule,
-        rule_ids: c1.value.rule_ids,
-      };
-      draft.confidence.classifier_agreement = agreed;
-      draft.confidence.rules_agreement = rulesAgree;
-      if (!agreed) draft.flags.push("CLASSIFIER_DISAGREEMENT");
-      if (!rulesAgree) draft.flags.push("RULES_DISAGREE");
-      for (const f of [...c1.value.ambiguity_flags, ...c2.value.ambiguity_flags]) draft.flags.push(f);
-    } else {
-      draft.classification = { verifiability: rules.verifiability, method_id: rules.method_id, agreed: false, rules: rules.rule, rule_ids: [] };
+    const counter = { calls: 0 };
+    try {
+      await readDraft(draft, { excerpt, context, projectBlock, knownAddresses, deps, counter, total: Math.min(spans.length, MAX_SPANS) });
+    } catch (e) {
+      // One failed call (a timeout, a refused budget hold, a bug) fails only this draft; the drafts
+      // already read are kept and stored.
+      const msg = e instanceof Error ? e.message : String(e);
+      draft.error = msg.slice(0, 500);
       draft.flags.push("SERV_OUTPUT_INVALID");
-      draft.problems.push(`classification failed: ${c1.error ?? c2.error}`);
+      draft.problems.push(`reading failed: ${msg.slice(0, 200)}`);
+      if (draft.fields && !draft.classification) {
+        const rules = classifyByRules(draft.fields, span.quote, draft.flags);
+        draft.classification = { verifiability: rules.verifiability, method_id: rules.method_id, agreed: false, rules: rules.rule, rule_ids: [] };
+      }
+      draft.flags = [...new Set(draft.flags)];
+      if (e instanceof ServError && HALTING.includes(e.kind)) halted = `not read: ${msg.slice(0, 200)}`;
     }
-    if (rules.verifiability === "external") draft.flags.push("EXTERNAL_EVIDENCE");
-    draft.flags = [...new Set(draft.flags)];
-    draft.needs_review = true;
+    calls += counter.calls;
     drafts.push(draft);
   }
 
   markContradictions(drafts);
   return { drafts, source_flags: [...sourceFlags], injection, dropped_spans: dropped, serv_calls: calls };
+}
+
+/** Extracts, grounds and classifies one draft in place, counting its SERV calls in x.counter. */
+async function readDraft(
+  draft: Draft,
+  x: { excerpt: string; context: string; projectBlock: string; knownAddresses: string[]; deps: PipelineDeps; counter: { calls: number }; total: number },
+): Promise<void> {
+  const { deps } = x;
+  const track = <T>(n: number, work: () => Promise<T>): Promise<T> => {
+    x.counter.calls += n;
+    return work();
+  };
+  deps.onProgress?.({ stage: "extract", detail: `${draft.index + 1}/${x.total}` });
+  const extracted = await track(1, () =>
+    call(
+      deps,
+      {
+        callSite: "extract",
+        model: MODELS.extract,
+        prompt: EXTRACT_PROMPT,
+        user: `${fence("EXCERPT", x.excerpt)}\n${fence("CONTEXT", x.context)}\n${fence("PROJECT", x.projectBlock)}`,
+        jsonSchema: EXTRACT_JSON_SCHEMA,
+        servTools: [{ kind: "shadow_agent", hint: SHADOW_HINT_EXTRACT, maxIterations: 3 }],
+        maxTokens: 2000,
+      },
+      ExtractOut,
+    ),
+  );
+  draft.fields = extracted.value;
+  draft.error = extracted.error;
+  if (!extracted.value) {
+    draft.flags.push("SERV_OUTPUT_INVALID");
+    return;
+  }
+  const fields = extracted.value;
+  const grounding = checkGrounding(fields, x.excerpt, x.context);
+  draft.flags.push(...grounding.flags, ...fields.ambiguity_flags);
+  draft.problems.push(...grounding.problems);
+  const subjectAddrs = fields.subjects.map((s) => s.address);
+  const look = lookalikes(subjectAddrs, x.knownAddresses.filter((a) => !subjectAddrs.some((s) => s.toLowerCase() === a)));
+  if (look.length) {
+    draft.flags.push("ADDRESS_LOOKALIKE");
+    draft.problems.push(...look.map((l) => `${l.candidate} resembles ${l.resembles} (possible address poisoning)`));
+  }
+  draft.confidence.grounding = groundingConfident(draft.flags);
+
+  deps.onProgress?.({ stage: "classify", detail: `${draft.index + 1}` });
+  const rules = classifyByRules(fields, draft.quote, draft.flags);
+  // Two readings of the same draft: the second gets the fields in another order (excerpt first),
+  // so the two requests are not byte-identical and a graph cannot answer both from one cached run.
+  const base = { callSite: "classify" as const, model: MODELS.classify, prompt: CLASSIFY_PROMPT, jsonSchema: CLASSIFY_JSON_SCHEMA, servTools: [], maxTokens: 600 };
+  const first: ServRequest = { ...base, user: JSON.stringify({ ...fields, excerpt: draft.quote }) };
+  const second: ServRequest = { ...base, user: JSON.stringify(Object.fromEntries([["excerpt", draft.quote], ...Object.entries(fields).reverse()])) };
+  const [c1, c2] = await track(2, () => Promise.all([call(deps, first, ClassifyOut), call(deps, second, ClassifyOut)]));
+  if (c1.value && c2.value) {
+    const agreed = c1.value.verifiability === c2.value.verifiability && c1.value.method_id === c2.value.method_id;
+    // Each reading must reach the rules' answer by the rules' own rule; agreement is never assumed
+    // from one reading.
+    const matches = (c: ClassifyOut) => c.method_id === rules.method_id && c.verifiability === rules.verifiability && c.rule_ids.includes(rules.rule);
+    const rulesAgree = matches(c1.value) && matches(c2.value);
+    draft.classification = {
+      verifiability: rules.verifiability,
+      method_id: rules.method_id,
+      agreed,
+      rules: rules.rule,
+      rule_ids: [...new Set([...c1.value.rule_ids, ...c2.value.rule_ids])],
+    };
+    draft.confidence.classifier_agreement = agreed;
+    draft.confidence.rules_agreement = rulesAgree;
+    if (!agreed) draft.flags.push("CLASSIFIER_DISAGREEMENT");
+    if (!rulesAgree) draft.flags.push("RULES_DISAGREE");
+    for (const f of [...c1.value.ambiguity_flags, ...c2.value.ambiguity_flags]) draft.flags.push(f);
+  } else {
+    draft.classification = { verifiability: rules.verifiability, method_id: rules.method_id, agreed: false, rules: rules.rule, rule_ids: [] };
+    draft.flags.push("SERV_OUTPUT_INVALID");
+    draft.problems.push(`classification failed: ${c1.error ?? c2.error}`);
+  }
+  if (rules.verifiability === "external") draft.flags.push("EXTERNAL_EVIDENCE");
+  draft.flags = [...new Set(draft.flags)];
+  draft.confidence.grounding = groundingConfident(draft.flags);
+  draft.needs_review = true;
 }
 
 /** Two drafts about the same subject and category with different thresholds or dates. */
