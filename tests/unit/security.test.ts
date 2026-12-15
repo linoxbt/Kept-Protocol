@@ -85,3 +85,82 @@ describe("request bodies", () => {
     expect(await readCapped(new Request("https://k/x", { method: "POST", body: "hello" }), 1024)).toBe("hello");
   });
 });
+
+describe("unverified edge header (audit S1)", () => {
+  afterEach(() => {
+    delete process.env.KEPT_EDGE_TOKEN_SHA256;
+    delete process.env.KEPT_EDGE_STRICT;
+  });
+
+  it("also keys limits on the connecting address while the edge header is unproven", async () => {
+    const { peerIdentity } = await import("@/lib/http");
+    // A direct caller claims a fresh client IP each time; the connecting address stays the same.
+    expect(peerIdentity(req({ "x-real-ip": "198.51.100.7", "x-nf-client-connection-ip": "203.0.113.1" }))).toBe("198.51.100.7");
+    expect(peerIdentity(req({ "x-forwarded-for": "6.6.6.6, 198.51.100.8", "x-nf-client-connection-ip": "203.0.113.2" }))).toBe("198.51.100.8");
+    expect(peerIdentity(req({ "x-real-ip": "2001:db8:1:2::9", "x-nf-client-connection-ip": "203.0.113.3" }))).toBe("2001:db8:1:2::/64");
+    // No second bucket when the client IP is already the connecting address or is proved by the edge.
+    expect(peerIdentity(req({ "x-real-ip": "198.51.100.7" }))).toBeNull();
+    process.env.KEPT_EDGE_TOKEN_SHA256 = createHash("sha256").update("edge-secret").digest("hex");
+    expect(peerIdentity(req({ "x-real-ip": "198.51.100.7", "x-nf-client-connection-ip": "203.0.113.1", "x-kept-edge": "edge-secret" }))).toBeNull();
+    process.env.KEPT_EDGE_STRICT = "1";
+    expect(peerIdentity(req({ "x-real-ip": "198.51.100.7", "x-nf-client-connection-ip": "203.0.113.1" }))).toBeNull();
+  });
+
+  it("reads the edge token hash from KEPT_EDGE_TOKEN_SHA256, falling back to the committed one when empty or malformed", async () => {
+    const { edgeTokenSha256 } = await import("@/lib/http");
+    const committed = edgeTokenSha256();
+    expect(committed).toMatch(/^[0-9a-f]{64}$/);
+    process.env.KEPT_EDGE_TOKEN_SHA256 = "";
+    expect(edgeTokenSha256()).toBe(committed);
+    process.env.KEPT_EDGE_TOKEN_SHA256 = "not-hex";
+    expect(edgeTokenSha256()).toBe(committed);
+    const rotated = createHash("sha256").update("rotated").digest("hex");
+    process.env.KEPT_EDGE_TOKEN_SHA256 = ` ${rotated.toUpperCase()} `;
+    expect(edgeTokenSha256()).toBe(rotated);
+    expect(clientIpInfo(req({ "x-nf-client-connection-ip": "203.0.113.5", "x-kept-edge": "rotated" })).source).toBe("edge");
+  });
+});
+
+describe("sign-in under a distributed attack (audit S2)", () => {
+  it("slows rather than closes sign-in once the deployment-wide budget is spent", async () => {
+    const { pressureDelayMs } = await import("@/lib/auth");
+    expect(pressureDelayMs(300)).toBe(0);
+    expect(pressureDelayMs(301)).toBe(1000);
+    expect(pressureDelayMs(400)).toBe(1000);
+    expect(pressureDelayMs(401)).toBe(2000);
+    expect(pressureDelayMs(10_000)).toBe(10_000);
+  });
+});
+
+describe("visitor-supplied preview tokens (audit S3)", () => {
+  it("treats any token other than the page's as the visitor's", async () => {
+    const { isVisitorToken } = await import("@/services/preview");
+    const page = "0x1111111111111111111111111111111111111111";
+    expect(isVisitorToken(page, page.toUpperCase().replace("0X", "0x"))).toBe(false);
+    expect(isVisitorToken(page, null)).toBe(false);
+    expect(isVisitorToken(page, "0x2222222222222222222222222222222222222222")).toBe(true);
+    expect(isVisitorToken(null, page)).toBe(true);
+  });
+});
+
+describe("preview readiness", () => {
+  it("never shows Ready to check with a blocking flag, with or without a detail suffix", async () => {
+    const { hasBlockingFlag } = await import("@/services/previews");
+    for (const f of ["UNIT_MISMATCH", "THIRD_PARTY_ADDRESS", "ADDRESS_FROM_CONTEXT", "NUMBER_FROM_CONTEXT", "ADJACENT_INJECTION", "INVALID_AMOUNT", "UNIT_MISMATCH: 15% of supply"])
+      expect(hasBlockingFlag(["DERIVED_VALUE", f]), f).toBe(true);
+    expect(hasBlockingFlag(["SOURCE_TRUNCATED", "DERIVED_VALUE"])).toBe(false);
+    expect(hasBlockingFlag(["UNIT_MISMATCHED"])).toBe(false);
+  });
+
+  it("caps anonymous previews deployment-wide, defaulting when TRYIT_GLOBAL_PER_HOUR is empty", async () => {
+    const { tryitGlobalPerHour, TRYIT_GLOBAL_PER_HOUR_DEFAULT } = await import("@/services/preview");
+    for (const v of [undefined, "", " ", "abc", "0", "-3", "1.5"]) {
+      if (v === undefined) delete process.env.TRYIT_GLOBAL_PER_HOUR;
+      else process.env.TRYIT_GLOBAL_PER_HOUR = v;
+      expect(tryitGlobalPerHour(), String(v)).toBe(TRYIT_GLOBAL_PER_HOUR_DEFAULT);
+    }
+    process.env.TRYIT_GLOBAL_PER_HOUR = "12";
+    expect(tryitGlobalPerHour()).toBe(12);
+    delete process.env.TRYIT_GLOBAL_PER_HOUR;
+  });
+});

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { clientIp, json, parseBody, route } from "@/lib/http";
+import { clientIp, json, limitPeer, parseBody, route } from "@/lib/http";
 import { DECLARATION_ROLES, submitDeclaration } from "@/services/declarations";
 import { requesterHash } from "@/services/ratelimit";
 
@@ -15,6 +15,7 @@ const Body = z.object({
 
 /** A project declares an address by signing Kept's message with it. Verified, then reviewed by a person. */
 export const POST = route(async (req: Request) => {
+  await limitPeer(req, "declare", 5, 86_400);
   const b = await parseBody(req, Body);
   const r = await submitDeclaration({ ...b, evidenceUrl: b.evidence_url ?? null, contact: b.contact ?? null, requester: requesterHash(clientIp(req)) });
   return json(r, { status: 201 });

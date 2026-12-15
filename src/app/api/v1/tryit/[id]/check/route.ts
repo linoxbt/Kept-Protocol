@@ -1,7 +1,8 @@
 import { after } from "next/server";
 import { z } from "zod";
+import { env } from "@/lib/env";
 import { MethodId } from "@/core/types";
-import { clientIp, json, parseBody, route } from "@/lib/http";
+import { clientIp, json, limitPeer, parseBody, route } from "@/lib/http";
 import { preparePreviewCheck } from "@/services/preview";
 import { startJob } from "@/services/jobs";
 import { requesterHash } from "@/services/ratelimit";
@@ -27,6 +28,7 @@ const Body = z.object({
 
 export const POST = route(async (req: Request, ctx: { params: Promise<{ id: string }> }) => {
   const { id } = await ctx.params;
+  await limitPeer(req, "tryit-check", env().TRYIT_PER_HOUR * 4, 3600);
   const b = await parseBody(req, Body);
   const requester = requesterHash(clientIp(req));
   // Validate and rate-limit now, so errors come back immediately; scan in the background.

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { clientIp, json, parseBody, route } from "@/lib/http";
+import { clientIp, json, limitPeer, parseBody, route } from "@/lib/http";
 import { startFollow } from "@/services/follow";
 import { requesterHash } from "@/services/ratelimit";
 
@@ -12,6 +12,7 @@ const Body = z.object({ url: z.string().url().max(2000) });
  */
 export const POST = route(async (req: Request, ctx: { params: Promise<{ id: string }> }) => {
   const { id } = await ctx.params;
+  await limitPeer(req, "follow", 5, 86_400);
   const b = await parseBody(req, Body);
   const r = await startFollow({ commitmentId: id, url: b.url, requester: requesterHash(clientIp(req)) });
   return json({ ...r, next: "submit the code your endpoint received to POST /api/v1/follows/{id} with {action: 'verify', token, code}" }, { status: 201 });

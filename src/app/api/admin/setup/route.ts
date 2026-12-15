@@ -1,6 +1,6 @@
 import { db } from "@/db/client";
 import { adminSetupOpen, createSession, sessionCookieHeader, setupTokenValid } from "@/lib/auth";
-import { clientIp, problem, readForm, route, seeOther } from "@/lib/http";
+import { clientIp, limitPeer, problem, readForm, route, seeOther } from "@/lib/http";
 import { hashPassword } from "@/lib/secrets";
 import { hit } from "@/services/ratelimit";
 
@@ -9,6 +9,7 @@ import { hit } from "@/services/ratelimit";
  * server prints in its log at start-up. Locks itself once used.
  */
 export const POST = route(async (req: Request) => {
+  await limitPeer(req, "setup", 10, 900);
   const limit = await hit(`setup:${clientIp(req)}`, 10, 900);
   if (!limit.allowed) return problem(429, "Too many requests", "wait 15 minutes");
   const form = await readForm(req);

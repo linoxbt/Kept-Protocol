@@ -1,8 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getAddress, isAddress } from "viem";
-import { baseUrl, clientIp } from "@/lib/http";
+import { baseUrl, clientIp, limitPeer } from "@/lib/http";
 import { signBody } from "@/receipts/signer";
 import { agentLookup } from "@/services/queries";
+import { RateLimited } from "@/services/preview";
 import { hit } from "@/services/ratelimit";
 import { paid } from "@/lib/x402";
 
@@ -19,8 +20,15 @@ async function handler(req: NextRequest): Promise<NextResponse> {
   if (!isAddress(token, { strict: false }) || ![8453, 84532].includes(chainId)) {
     return NextResponse.json({ title: "Bad request", status: 400, detail: "chain_id must be 8453 or 84532 and token a valid address" }, { status: 400, headers: { "content-type": "application/problem+json" } });
   }
+  const peerOk = await limitPeer(req, "agent", 120, 60).then(
+    () => true,
+    (e) => {
+      if (e instanceof RateLimited) return false;
+      throw e;
+    },
+  );
   const limit = await hit(`agent:${clientIp(req)}`, 120, 60);
-  if (!limit.allowed) return NextResponse.json({ title: "Too many requests", status: 429 }, { status: 429 });
+  if (!peerOk || !limit.allowed) return NextResponse.json({ title: "Too many requests", status: 429 }, { status: 429 });
   const data = await agentLookup(chainId, getAddress(token), baseUrl(req));
   const body = JSON.stringify(data);
   const { signature, signer } = await signBody(body);
