@@ -81,4 +81,20 @@ d("Kept HTTP API", () => {
   it("protects the cron endpoint", async () => {
     expect((await fetch(`${BASE}/api/cron/tick`)).status).toBe(401);
   });
+
+  it("publishes an OpenAPI document that covers the routes added after launch", async () => {
+    const doc = await (await fetch(`${BASE}/api/v1/openapi.json`)).json();
+    for (const path of ["/api/v1/chain/head", "/api/v1/webhooks/{id}", "/api/v1/demo-pages/{slug}", "/api/v1/monitoring-requests/{id}"]) expect(doc.paths, path).toHaveProperty([path]);
+    expect(doc.paths["/api/v1/tryit"].post.responses).toHaveProperty("202");
+  });
+
+  it("refuses a cross-site text/plain write that carries a session cookie", async () => {
+    const res = await fetch(`${BASE}/api/v1/projects`, {
+      method: "POST",
+      headers: { "content-type": "text/plain", cookie: "kept_session=1.x", "sec-fetch-site": "cross-site" },
+      body: JSON.stringify({ name: "x" }),
+    });
+    expect([401, 403, 415]).toContain(res.status);
+  });
 });
+
