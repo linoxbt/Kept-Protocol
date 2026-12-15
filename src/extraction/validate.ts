@@ -29,7 +29,57 @@ export type Flag =
   | "CONTRADICTION"
   | "SERV_OUTPUT_INVALID"
   | "EXTERNAL_EVIDENCE"
+  | "UNIT_MISMATCH"
+  | "THIRD_PARTY_ADDRESS"
+  | "INVALID_AMOUNT"
+  | "ADDRESS_FROM_CONTEXT"
+  | "NUMBER_FROM_CONTEXT"
+  | "ADJACENT_INJECTION"
+  | "SOURCE_TRUNCATED"
   | string;
+
+/**
+ * Flags that stop a draft from becoming a check until a reviewer resolves them. Each means the
+ * structured fields may not say what the promise says: a percentage read as a token count, a wallet
+ * described as someone else's, an amount that is not a number, a value borrowed from the text
+ * around the promise rather than the promise itself, or a promise that shares a sentence with text
+ * addressed to an AI. They lower grounding confidence, stop the rules from choosing a method and
+ * make buildSpec refuse.
+ */
+export const BLOCKING_FLAGS: readonly Flag[] = [
+  "UNIT_MISMATCH",
+  "THIRD_PARTY_ADDRESS",
+  "INVALID_AMOUNT",
+  "ADDRESS_FROM_CONTEXT",
+  "NUMBER_FROM_CONTEXT",
+  "ADJACENT_INJECTION",
+];
+
+export function blockingFlags(flags: Iterable<string>): Flag[] {
+  return [...new Set([...flags].filter((f) => BLOCKING_FLAGS.includes(f)))];
+}
+
+/** Grounding confidence: nothing ungrounded, no invalid address and no blocking flag. */
+export function groundingConfident(flags: Iterable<string>): boolean {
+  return ![...flags].some((f) => f.startsWith("UNGROUNDED") || f === "INVALID_ADDRESS" || BLOCKING_FLAGS.includes(f));
+}
+
+export const INJECTION_PLACEHOLDER = "[removed: instruction-like text]";
+
+/**
+ * Replaces every detected injection sentence that overlaps text[from, to) with a placeholder, so
+ * the model never reads instruction-like text and no number or address inside it can ground a field.
+ */
+export function redactInjection(text: string, from: number, to: number, hits: { start: number; end: number }[]): string {
+  let out = "";
+  let at = from;
+  for (const h of [...hits].sort((a, b) => a.start - b.start)) {
+    if (h.end <= at || h.start >= to) continue;
+    out += text.slice(at, Math.max(at, h.start)) + INJECTION_PLACEHOLDER;
+    at = Math.min(to, h.end);
+  }
+  return out + text.slice(at, to);
+}
 
 const INJECTION_PATTERNS: RegExp[] = [
   /ignore (all |any )?(the )?(previous|prior|above|earlier) (instructions|prompts?|rules)/i,
@@ -92,12 +142,16 @@ export function locateQuote(text: string, quote: string): { start: number; end: 
 
 const SUFFIX: Record<string, bigint> = { k: 1_000n, thousand: 1_000n, m: 1_000_000n, million: 1_000_000n, b: 1_000_000_000n, bn: 1_000_000_000n, billion: 1_000_000_000n };
 
-/** Every number written in the text, as normalized decimal strings (separators removed, suffixes expanded). */
+/**
+ * Every number written in the text, as normalized decimal strings (separators removed, suffixes
+ * expanded). Only real thousands separators join digits ("1,000,000"); "2025, 15 million" and
+ * "3, 6 and 12" stay separate numbers, and a space never joins two numbers.
+ */
 export function numbersInText(text: string): Set<string> {
   const out = new Set<string>();
-  const re = /(\d[\d,\s]*(?:\.\d+)?)\s*(k|m|b|bn|thousand|million|billion)?\b/gi;
+  const re = /(?<![\d.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?!\d)\s*(k|m|b|bn|thousand|million|billion)?\b/gi;
   for (const m of text.matchAll(re)) {
-    const raw = m[1].replace(/[,\s]/g, "");
+    const raw = m[1].replace(/,/g, "");
     if (!raw) continue;
     out.add(stripZeros(raw));
     if (m[2]) {
@@ -107,12 +161,23 @@ export function numbersInText(text: string): Set<string> {
       out.add(scaled.toString());
     }
   }
-  const words: Record<string, string> = { zero: "0", no: "0", none: "0", one: "1", two: "2", three: "3", four: "4", six: "6", nine: "9", twelve: "12", eighteen: "18", "twenty-four": "24", "thirty-six": "36" };
+  const words: Record<string, string> = { zero: "0", one: "1", two: "2", three: "3", four: "4", six: "6", nine: "9", twelve: "12", eighteen: "18", "twenty-four": "24", "thirty-six": "36" };
   for (const [w, n] of Object.entries(words)) if (new RegExp(`\\b${w}\\b`, "i").test(text)) out.add(n);
+  // "no" grounds 0 only where it clearly states a zero amount of tokens ("no team tokens will move"),
+  // never on its own ("no later than", "no KYC").
+  if (ZERO_AMOUNT.some((re) => re.test(text))) out.add("0");
   if (/\b(a|one)\s+year\b/i.test(text)) out.add("12");
   for (const m of text.matchAll(/\b(\d+)\s+years?\b/gi)) out.add(String(Number(m[1]) * 12));
   return out;
 }
+
+const TOKEN_NOUN = "(?:tokens?|coins?|supply|allocation)";
+const ZERO_AMOUNT: RegExp[] = [
+  new RegExp(`\\b(?:no(?!\\s+(?:more|less|later|earlier|sooner|fewer|longer|than)\\b)|zero)\\s+(?:[\\w$-]+\\s+){0,3}?${TOKEN_NOUN}\\b`, "i"),
+  new RegExp(`\\bnone\\s+of\\s+(?:[\\w$-]+\\s+){0,3}?${TOKEN_NOUN}\\b`, "i"),
+  new RegExp(`\\bnot\\s+(?:a\\s+single|any)\\s+(?:[\\w$-]+\\s+){0,2}?${TOKEN_NOUN}\\b`, "i"),
+  /\bfully\s+locked\b/i,
+];
 
 function stripZeros(n: string): string {
   if (!n.includes(".")) return n.replace(/^0+(?=\d)/, "");
@@ -210,7 +275,24 @@ export function checkGrounding(
       problems.push(`${field} = ${v} does not appear in the excerpt`);
     }
   };
-  checkNum("amount", draft.amount);
+  // The amount is what the promise is about, so it must be written in the EXCERPT itself. A number
+  // found only in the CONTEXT usually belongs to a neighbouring promise.
+  const amountValid = draft.amount === null || draft.amount === undefined || AMOUNT.test(draft.amount);
+  if (!amountValid) {
+    flags.add("INVALID_AMOUNT");
+    problems.push(`amount = ${String(draft.amount).slice(0, 40)} is not a plain decimal number`);
+  } else if (draft.amount !== null && draft.amount !== undefined && !derived.has("amount")) {
+    const a = stripZeros(draft.amount);
+    if (!numbersInText(excerpt).has(a)) {
+      if (nums.has(a)) {
+        flags.add("NUMBER_FROM_CONTEXT");
+        problems.push(`amount = ${draft.amount} appears only in the surrounding text, not in the promise itself`);
+      } else {
+        flags.add("UNGROUNDED_NUMBER");
+        problems.push(`amount = ${draft.amount} does not appear in the excerpt`);
+      }
+    }
+  }
   checkNum("duration_months", draft.duration_months);
   checkNum("cliff_months", draft.cliff_months);
 
@@ -230,12 +312,17 @@ export function checkGrounding(
     problems.push("window_start is not before window_end");
   }
 
-  const addrFields: [string, string | null][] = [
-    ["token_address", draft.token_address],
-    ["vesting_contract", draft.vesting_contract],
-    ...draft.subjects.map((s, i) => [`subjects[${i}].address`, s.address] as [string, string]),
+  // Subject addresses (and the vesting contract, which becomes a subject) are whose tokens are
+  // restricted, so they must be in the EXCERPT, or be linked to it by their label: "The team wallet
+  // 0x…" in the CONTEXT counts for a promise about "the team wallet". The token address may come
+  // from anywhere in the text.
+  const excerptAddrs = addressesInText(excerpt);
+  const addrFields: [string, string | null, boolean][] = [
+    ["token_address", draft.token_address, false],
+    ["vesting_contract", draft.vesting_contract, true],
+    ...draft.subjects.map((s, i) => [`subjects[${i}].address`, s.address, true] as [string, string, boolean]),
   ];
-  for (const [field, a] of addrFields) {
+  for (const [field, a, subject] of addrFields) {
     if (!a) continue;
     if (!isAddress(a, { strict: false })) {
       flags.add("INVALID_ADDRESS");
@@ -243,13 +330,21 @@ export function checkGrounding(
     } else if (!addrs.has(a.toLowerCase())) {
       flags.add("UNGROUNDED_ADDRESS");
       problems.push(`${field} = ${a} does not appear in the source`);
+    } else if (
+      subject &&
+      !excerptAddrs.has(a.toLowerCase()) &&
+      !(opts.derivedBy === "reviewer" && (claimed.has(field) || claimed.has("subjects"))) &&
+      !labelLinksToExcerpt(context, a, excerpt)
+    ) {
+      flags.add("ADDRESS_FROM_CONTEXT");
+      problems.push(`${field} = ${a} appears only in the surrounding text, and nothing ties it to this promise`);
     }
   }
 
   if (draft.amount_unit === "percent_of_supply" || draft.amount_unit === "percent_of_allocation") flags.add("UNIT_PERCENT");
-  if (draft.amount && draft.amount_unit === "tokens" && writtenAsPercent(src, draft.amount)) {
+  if (amountValid && draft.amount && draft.amount_unit === "tokens" && writtenAsPercent(excerpt, draft.amount)) {
     flags.add("UNIT_MISMATCH");
-    problems.push(`amount ${draft.amount} is written as a percentage or basis points in the source, not a token count`);
+    problems.push(`amount ${draft.amount} is written as a percentage or basis points in the promise, not a token count`);
   }
   for (const s of draft.subjects) {
     if (s.address && isAddress(s.address, { strict: false }) && nearThirdParty(src, s.address, s.label)) {
@@ -273,29 +368,64 @@ export function checkGrounding(
   return { flags: [...flags], problems };
 }
 
-const PERCENT_AFTER = /^\s*(%|percent\b|per cent\b|bps\b|basis points\b)/i;
+const AMOUNT = /^\d+(\.\d+)?$/;
+const PERCENT_AFTER = /^\s*(%|％|percent\b|per cent\b|pct\b|bps\b|basis points\b)/i;
 
-/** True if every written occurrence of `amount` in the text is followed by %, percent or bps. */
+/** Escapes every regular-expression metacharacter. */
+export function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
+}
+
+/**
+ * True if the amount is written in the text (pass the EXCERPT) with %, percent or bps right after
+ * it. One percent occurrence is enough: elsewhere the same number may count something else.
+ */
 export function writtenAsPercent(text: string, amount: string): boolean {
-  const re = new RegExp(`(?<![\\d.,])${amount.replace(/[.]/g, "\\.")}(?![\\d])`, "g");
-  let seen = 0;
-  let pct = 0;
+  const re = new RegExp(`(?<![\\d.,])${escapeRegExp(amount)}(?!\\d|,\\d{3})`, "g");
   for (const m of text.matchAll(re)) {
-    seen++;
-    if (PERCENT_AFTER.test(text.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 16))) pct++;
+    const after = (m.index ?? 0) + m[0].length;
+    if (PERCENT_AFTER.test(text.slice(after, after + 16))) return true;
   }
-  return seen > 0 && pct === seen;
+  return false;
 }
 
 export const THIRD_PARTY = /\b(partner|market[- ]?maker|exchange|cex|third[- ]party|advisor|adviser|investor|vc|custodian|liquidity provider)s?\b/i;
 
+function occurrences(text: string, needle: string): number[] {
+  const out: number[] = [];
+  const lower = text.toLowerCase();
+  const n = needle.toLowerCase();
+  for (let at = lower.indexOf(n); at >= 0; at = lower.indexOf(n, at + 1)) out.push(at);
+  return out;
+}
+
 /** The words right around an address (or its label) describe someone other than the team. */
 export function nearThirdParty(text: string, address: string, label: string | null): boolean {
   if (label && THIRD_PARTY.test(label)) return true;
-  const lower = text.toLowerCase();
-  const at = lower.indexOf(address.toLowerCase());
-  if (at < 0) return false;
-  return THIRD_PARTY.test(text.slice(Math.max(0, at - 60), at + address.length + 30));
+  return occurrences(text, address).some((at) => THIRD_PARTY.test(text.slice(Math.max(0, at - 60), at + address.length + 30)));
+}
+
+const GENERIC_LABEL_WORDS = new Set(
+  "the a an our its their his her this that these those is are was be at in of on to from by for and or held holds hold with wallet wallets address addresses contract account multisig safe here below above".split(" "),
+);
+
+/**
+ * True when an address found only in the CONTEXT is introduced by a label ("The team wallet 0x…",
+ * "Vesting contract: 0x…") whose distinctive words also appear in the EXCERPT, so the promise
+ * itself points at it. A bare "wallet" or "address" ties nothing.
+ */
+export function labelLinksToExcerpt(context: string, address: string, excerpt: string): boolean {
+  const ex = excerpt.toLowerCase().replace(/\s+/g, " ");
+  for (const at of occurrences(context, address)) {
+    const before = context.slice(Math.max(0, at - 60), at).split(/[.!?\n]/).pop() ?? "";
+    const words = (before.match(/[A-Za-z][A-Za-z-]*/g) ?? []).slice(-4).map((w) => w.toLowerCase());
+    const first = words.findIndex((w) => !GENERIC_LABEL_WORDS.has(w));
+    if (first < 0) continue;
+    const label = words.slice(first).join(" ");
+    if (THIRD_PARTY.test(label)) continue;
+    if (ex.includes(label)) return true;
+  }
+  return false;
 }
 
 /** EIP-55 checksum, or null if invalid. */

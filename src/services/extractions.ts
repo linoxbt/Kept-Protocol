@@ -10,7 +10,7 @@ import { db, type Sql } from "@/db/client";
 import { runExtraction, type Draft, type ExtractionResult, type ProjectContext } from "@/extraction/pipeline";
 import { classifyByRules } from "@/extraction/rules";
 import { buildSpec } from "@/extraction/spec";
-import { addressesInText, checkGrounding, checksum, nearThirdParty } from "@/extraction/validate";
+import { addressesInText, blockingFlags, checkGrounding, checksum, groundingConfident, nearThirdParty } from "@/extraction/validate";
 import { newId } from "@/lib/ids";
 import { ExtractOut } from "@/serv/schemas";
 import { ServError } from "@/serv/client";
@@ -109,7 +109,7 @@ export async function createManualDraft(
   const end = start + input.quote.length;
   const context = snap.text.slice(Math.max(0, start - 1000), Math.min(snap.text.length, end + 1000));
   const grounding = checkGrounding(fields, input.quote, context, { derivedBy: "reviewer" });
-  const rules = classifyByRules(fields, input.quote);
+  const rules = classifyByRules(fields, input.quote, grounding.flags);
   const draft: Draft = {
     index: 0,
     quote: input.quote,
@@ -121,7 +121,7 @@ export async function createManualDraft(
     classification: { verifiability: rules.verifiability, method_id: rules.method_id, agreed: true, rules: rules.rule, rule_ids: [rules.rule] },
     flags: [...new Set([...grounding.flags, ...fields.ambiguity_flags, "MANUAL_DRAFT"])],
     problems: grounding.problems,
-    confidence: { grounding: !grounding.flags.some((f) => f.startsWith("UNGROUNDED")), classifier_agreement: true, rules_agreement: true },
+    confidence: { grounding: groundingConfident(grounding.flags), classifier_agreement: true, rules_agreement: true },
     needs_review: true,
     error: null,
   };
@@ -214,6 +214,14 @@ export async function prepareSpec(req: ConfirmRequest, sql: Sql = db(), opts: { 
     if (after.length) throw new Conflict(`edits must match the source text (${after.join(", ")}); publish a new source or declare the value as derived`);
   }
   const fields = merged.data;
+  // Blocking flags are recomputed on the fields being confirmed, so a reviewer edit that fixes the
+  // unit or the address clears them; a flag on the passage itself (adjacent injection) cannot be
+  // edited away. A visitor's own amount is not "borrowed from the context" even if the page repeats it.
+  const recheck = checkGrounding(fields, draft.quote, draft.context, { derivedBy: "reviewer" }).flags.filter(
+    (f) => !(opts.visitorSupplied && f === "NUMBER_FROM_CONTEXT" && req.edits && "amount" in req.edits),
+  );
+  const blocking = blockingFlags([...recheck, ...draft.flags.filter((f) => f === "ADJACENT_INJECTION")]);
+  if (blocking.length) throw new Invalid(`this draft has unresolved blocking flags (${blocking.join(", ")}); correct the fields from the source or record it without monitoring`);
   const method = req.methodId ?? (draft.classification?.method_id as MethodId | "none" | undefined);
   if (!method || method === "none" || !(method in METHODS)) throw new Invalid("this commitment has no registered verification method; it can be recorded but not monitored");
 
@@ -247,6 +255,7 @@ export async function prepareSpec(req: ConfirmRequest, sql: Sql = db(), opts: { 
     excerpt: draft.quote,
     attribution,
     internal_addresses: req.internalAddresses,
+    flags: blocking,
   });
   if (!built.spec) throw new Invalid(built.errors.join("; "));
   return { spec: built.spec, draft, extraction, snapshot, project };
