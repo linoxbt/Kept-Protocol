@@ -36,19 +36,31 @@ describe("SERV Graph Sharding route", () => {
     expect(graphIdsFromEnv({ SERV_GRAPH_LOCATE_ID: "gr_3d039bd8de63381a", SERV_GRAPH_EXTRACT_ID: "gpt-5.4-mini", SERV_GRAPH_CLASSIFY_ID: "" })).toEqual({ locate: "gr_3d039bd8de63381a" });
   });
 
-  it("sends the graph id as the model, the prompt as instructions and the document as input", () => {
+  it("sends the graph id as the model and the graph input in instructions", () => {
     const body = graphRequestBody("gr_abc", req) as Record<string, unknown>;
     expect(body.model).toBe("gr_abc");
-    expect(body.instructions).toBe(LOCATE_PROMPT.text);
-    expect(body.input).toBe("[SOURCE]\nTeam tokens are locked for 12 months.\n[/SOURCE]");
+    // A graph reads its input from `instructions`; Kept's prompt is not sent (the graph was built from it).
+    expect(JSON.parse(String(body.instructions))).toEqual({ SOURCE: "Team tokens are locked for 12 months." });
+    expect(body).not.toHaveProperty("input");
+    expect(String(body.instructions)).not.toContain(LOCATE_PROMPT.text.slice(0, 40));
     expect(body).toHaveProperty("text.format.type", "json_schema");
     const loose = graphRequestBody("gr_abc", req, false) as Record<string, unknown>;
     expect(loose).not.toHaveProperty("text");
-    expect(String(loose.instructions)).toContain("JSON Schema");
+    expect(loose.instructions).toBe(body.instructions);
   });
 
-  it("turns each fenced part into a [NAME] block for graphs", () => {
-    expect(graphInput("<<<EXCERPT\nLocked 12 months.\nEXCERPT>>>\n<<<CONTEXT\nTeam tokens.\nCONTEXT>>>")).toBe("[EXCERPT]\nLocked 12 months.\n[/EXCERPT]\n[CONTEXT]\nTeam tokens.\n[/CONTEXT]");
+  it("turns the fenced parts into one JSON object keyed by name, with JSON parts as objects", () => {
+    const user = '<<<EXCERPT\nLocked 12 months.\nEXCERPT>>>\n<<<CONTEXT\nTeam tokens.\nCONTEXT>>>\n<<<PROJECT\n{"name":"K","chain_id":8453}\nPROJECT>>>';
+    expect(JSON.parse(graphInput(user))).toEqual({ EXCERPT: "Locked 12 months.", CONTEXT: "Team tokens.", PROJECT: { name: "K", chain_id: 8453 } });
+  });
+
+  it("passes input with no fences (a classify draft) through unchanged", () => {
+    const draft = JSON.stringify({ category: "token_lock", excerpt: "Locked." });
+    expect(graphInput(draft)).toBe(draft);
+  });
+
+  it("keeps a part that only looks like JSON as text", () => {
+    expect(JSON.parse(graphInput("<<<CONTEXT\n{not json\nCONTEXT>>>"))).toEqual({ CONTEXT: "{not json" });
   });
 
   it("parses output items, strips a code fence and maps truncation to finish_reason length", () => {

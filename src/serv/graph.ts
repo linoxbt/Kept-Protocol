@@ -37,26 +37,40 @@ export function graphIdsFromEnv(source: Record<string, string | undefined> = pro
 }
 
 /**
- * Wire body for POST /v1/responses with a graph id as the model. The system prompt goes in
- * `instructions` (SERV requires one on every request); the fenced, untrusted document goes in
- * `input`. With `strictFormat` the JSON schema rides in `text.format`; without it (for a graph
- * that rejects text.format) the schema is restated at the end of the instructions instead.
- */
-/**
- * Kept fences untrusted text as <<<NAME ... NAME>>> for the direct route. Graph prompts describe
- * their input in plain words, so graph calls get the same parts as [NAME] ... [/NAME] blocks,
- * which a graph's script nodes can split on. Fence-collision handling is already done by fence().
+ * The graph's input. A Graph Sharding graph reads its input from the `instructions` field (or the
+ * first system message) as text or a JSON object, and its script nodes look fields up by name. Kept
+ * fences untrusted text as <<<NAME ... NAME>>> for the direct route; for a graph the same parts
+ * become one JSON object keyed by those names ({"EXCERPT": ..., "CONTEXT": ..., "PROJECT": {...}}),
+ * which the graph prompts in graphs/*.prompt.md name exactly. A part that holds JSON (PROJECT) is
+ * passed as an object. Input with no fences (classify already sends a JSON draft) is passed as is.
+ * Kept's own prompt is not sent: the graph was built from it.
  */
 export function graphInput(user: string): string {
-  return user.replace(/<<<([A-Z]+)\n([\s\S]*?)\n\1>>>/g, (_m, name: string, body: string) => `[${name}]\n${body}\n[/${name}]`);
+  const parts: Record<string, unknown> = {};
+  for (const m of user.matchAll(/<<<([A-Z]+)\n([\s\S]*?)\n\1>>>/g)) {
+    const [, name, body] = m;
+    let value: unknown = body;
+    if (/^\s*[{[]/.test(body)) {
+      try {
+        value = JSON.parse(body);
+      } catch {
+        value = body;
+      }
+    }
+    parts[name] = value;
+  }
+  return Object.keys(parts).length ? JSON.stringify(parts) : user;
 }
 
+/**
+ * Wire body for POST /v1/responses with a graph id as the model. With `strictFormat` the JSON schema
+ * also rides in `text.format`; without it (for a graph that rejects text.format) it is left out and
+ * the graph's own output schema applies. Either way Kept validates the answer against its schema.
+ */
 export function graphRequestBody(graphId: string, req: ServRequest, strictFormat = true): object {
-  const schemaNote = `\n\nReturn only one JSON object that matches this JSON Schema, with no prose and no code fence:\n${JSON.stringify(req.jsonSchema.schema)}`;
   return {
     model: graphId,
-    instructions: strictFormat ? req.prompt.text : req.prompt.text + schemaNote,
-    input: graphInput(req.user),
+    instructions: graphInput(req.user),
     max_output_tokens: req.maxTokens,
     stream: false,
     ...(strictFormat
@@ -151,7 +165,7 @@ export class GraphRoutingClient implements ServClient {
   async runGraph(graphId: string, req: ServRequest): Promise<ServResponse> {
     const t0 = Date.now();
     let res = await this.post(graphRequestBody(graphId, req, true));
-    // Some graphs do not accept text.format; restate the schema in the instructions and retry once.
+    // Some graphs do not accept text.format; retry once without it (the graph's own output schema applies).
     if (res.status === 400) res = await this.post(graphRequestBody(graphId, req, false));
     if (res.status === 401 || res.status === 403) throw new ServError("SERV rejected the API key", "auth", res.status);
     if (!res.ok) {

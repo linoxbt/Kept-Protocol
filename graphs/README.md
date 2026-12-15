@@ -32,8 +32,9 @@ SERV_GRAPH_CLASSIFY_ID=gr_...
 ## How it is called
 
 `src/serv/graph.ts` sends each step to its graph as a normal `POST /v1/responses` call with the
-`gr_` id as the model, Kept's versioned prompt as `instructions` and the fenced document as `input`.
-If a graph rejects the strict JSON format, the schema moves into the instructions and the call is
+`gr_` id as the model and the graph's input as one JSON object in `instructions` (a graph reads its
+input there, not from `input`): `{"SOURCE": ...}` for locate, `{"EXCERPT", "CONTEXT", "PROJECT"}` for
+extract, the JSON draft for classify. If a graph rejects the strict JSON format, the call is
 sent once more. If a graph run fails, that one call falls back to the direct SERV Reasoning route,
 is charged as a retry, and is stored as "fell back" so it never counts as a graph answer.
 A step with no graph id configured calls SERV Reasoning directly, exactly as before.
