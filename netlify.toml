@@ -10,7 +10,7 @@
 
 [[redirects]]
   from = "/*"
-  to = "https://kept-web-production-ef47f9ac.up.railway.app/:splat"
+  to = "https://kept-web-production-0628f289.up.railway.app/:splat"
   status = 200
   force = true
   headers = { X-From = "netlify" }
