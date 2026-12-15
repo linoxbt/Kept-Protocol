@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { privateKeyToAccount } from "viem/accounts";
-import { canonicalJson, checkReceipt, receiptHash, signReceipt, type ReceiptBody } from "@/receipts/receipt";
+import { canonicalJson, checkReceipt, receiptHash, signReceipt, verifyChain, type ReceiptBody, type SignedReceipt } from "@/receipts/receipt";
+import { assertSignerKeyPolicy } from "@/lib/secrets";
 import { merkleProof, merkleRoot, verifyProof } from "@/receipts/merkle";
 import { DEV_SIGNER_KEY } from "@/receipts/signer";
 import { lockSpec } from "../fixtures";
@@ -57,5 +58,47 @@ describe("merkle", () => {
   it("handles a single leaf", () => {
     expect(merkleRoot([leaves[0]])).toBe(leaves[0]);
     expect(verifyProof(leaves[0], [], leaves[0])).toBe(true);
+  });
+});
+
+describe("hash chain walk (audit Missing 6)", () => {
+  async function chain(n: number): Promise<SignedReceipt[]> {
+    const out: SignedReceipt[] = [];
+    for (let i = 0; i < n; i++) out.push(await signReceipt({ ...body(), receipt_id: `kr_${i}`, prev_sha256: out[i - 1]?.sha256 ?? null }, signer));
+    return out;
+  }
+
+  it("accepts a linear chain in any order and records it genesis first", async () => {
+    const c = await chain(4);
+    const r = await verifyChain([c[2], c[0], c[3], c[1]], { expectedSigner: signer.address });
+    expect(r).toMatchObject({ ok: true, order: ["kr_0", "kr_1", "kr_2", "kr_3"] });
+  });
+
+  it("finds a fork, a gap, a second genesis, a tampered receipt and a wrong signer", async () => {
+    const c = await chain(3);
+    const fork = await signReceipt({ ...body(), receipt_id: "kr_fork", prev_sha256: c[0].sha256 }, signer);
+    expect((await verifyChain([...c, fork])).problems.join("\n")).toMatch(/fork: 2 receipts/);
+    expect((await verifyChain([c[0], c[2]])).problems.join("\n")).toMatch(/not in the set/);
+    const g2 = await signReceipt({ ...body(), receipt_id: "kr_g2" }, signer);
+    expect((await verifyChain([...c, g2])).problems.join("\n")).toMatch(/2 genesis receipts/);
+    const tampered = { ...c[1], body: { ...c[1].body, result: { ...c[1].body.result, status: "breached" as const } } };
+    expect((await verifyChain([c[0], tampered, c[2]])).ok).toBe(false);
+    expect((await verifyChain(c, { expectedSigner: "0x0000000000000000000000000000000000000001" })).problems.join("\n")).toMatch(/expected 0x0000/);
+  });
+
+  it("signs and verifies a check-failure receipt (outcome error) like any other", async () => {
+    const r = await signReceipt({ ...body(), result: { ...body().result, outcome: "error", reason: "Check failed: a chain provider request failed." } }, signer);
+    expect(await checkReceipt(r)).toMatchObject({ hashMatches: true, signatureValid: true });
+  });
+});
+
+describe("signer key policy in production (audit Security 5)", () => {
+  it("refuses a database-generated signer stored in plaintext, and allows the live setup", () => {
+    const prod = { NODE_ENV: "production" } as NodeJS.ProcessEnv;
+    expect(() => assertSignerKeyPolicy("database-plaintext", prod)).toThrow(/stored unencrypted/);
+    expect(() => assertSignerKeyPolicy("database-encrypted", prod)).not.toThrow();
+    expect(() => assertSignerKeyPolicy("env", prod)).not.toThrow();
+    expect(() => assertSignerKeyPolicy("database-plaintext", { NODE_ENV: "development" } as NodeJS.ProcessEnv)).not.toThrow();
+    expect(() => assertSignerKeyPolicy("database-plaintext", { NODE_ENV: "production", KEPT_ALLOW_DEV_KEYS: "1" } as NodeJS.ProcessEnv)).not.toThrow();
   });
 });

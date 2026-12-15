@@ -67,6 +67,28 @@ export function openValue(stored: string): string {
 
 let loaded = false;
 
+/** Where the receipt signer key came from on this start. */
+export type SignerSource = "env" | "database-encrypted" | "database-plaintext" | "none";
+let signerSource: SignerSource = "none";
+
+/** For health and assertProductionEnv: env (injected), database-encrypted (under the KEK), database-plaintext, none. */
+export function signerKeySource(): SignerSource {
+  return signerSource;
+}
+
+/**
+ * Production rule for the receipt-signing key: it is injected through the environment, or, if the
+ * deployment bootstrapped it into its own database, it is stored encrypted under KEPT_SECRETS_KEK.
+ * A database-generated key stored in plaintext (anyone with a dump could forge receipts) refuses
+ * to start. KEPT_ALLOW_DEV_KEYS=1 is the same escape hatch assertProductionEnv honours.
+ */
+export function assertSignerKeyPolicy(source: SignerSource = signerSource, e: NodeJS.ProcessEnv = process.env): void {
+  if (e.NODE_ENV !== "production" || e.KEPT_ALLOW_DEV_KEYS === "1") return;
+  if (source === "database-plaintext") {
+    throw new Error("refusing to start: the receipt signing key was generated into the database and is stored unencrypted. Set KEPT_SECRETS_KEK (64 hex chars) so it is encrypted at rest, or inject KEPT_SIGNER_PRIVATE_KEY.");
+  }
+}
+
 /** Tests only: lets bootstrapSecrets run again in the same process. */
 export function resetBootstrapForTests(): void {
   loaded = false;
@@ -78,6 +100,12 @@ export async function bootstrapSecrets(): Promise<void> {
   const url = process.env.DATABASE_URL;
   if (!url) return;
   const missing = Object.keys(GENERATED).filter((k) => !process.env[k]);
+  const signerFromEnv = !!process.env.KEPT_SIGNER_PRIVATE_KEY;
+  const production = process.env.NODE_ENV === "production" && process.env.KEPT_ALLOW_DEV_KEYS !== "1";
+  // Never generate a signing key in production that would be stored in plaintext.
+  if (production && !signerFromEnv && !secretsEncrypted()) {
+    throw new Error("refusing to start: no KEPT_SIGNER_PRIVATE_KEY and no KEPT_SECRETS_KEK. In production the receipt signing key must be injected, or bootstrapped into the database encrypted under KEPT_SECRETS_KEK.");
+  }
   const sql = postgres(url, { max: 1, prepare: false, onnotice: () => {}, connect_timeout: 15 });
   try {
     await sql`create table if not exists kept_secrets (name text primary key, value text not null, created_at timestamptz not null default now())`;
@@ -98,7 +126,14 @@ export async function bootstrapSecrets(): Promise<void> {
         await sql`update kept_secrets set value = ${sealValue(r.value)} where name = ${r.name} and value = ${r.value}`;
       }
       if (missing.includes(r.name)) process.env[r.name] = openValue(r.value);
+      if (r.name === "KEPT_SIGNER_PRIVATE_KEY" && !signerFromEnv) {
+        // Re-read: the row was re-encrypted just above when a KEK is configured.
+        const [now] = await sql<{ value: string }[]>`select value from kept_secrets where name = 'KEPT_SIGNER_PRIVATE_KEY'`;
+        signerSource = now?.value.startsWith(ENC_PREFIX) ? "database-encrypted" : "database-plaintext";
+      }
     }
+    if (signerFromEnv) signerSource = "env";
+    assertSignerKeyPolicy(signerSource);
     resetEnvCache();
     loaded = true;
   } finally {
