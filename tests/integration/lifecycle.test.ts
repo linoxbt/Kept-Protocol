@@ -33,6 +33,7 @@ import { ensureReplays } from "@/services/showcase";
 import { privateKeyToAccount } from "viem/accounts";
 import { claimDue } from "@/services/monitor";
 import { migrate } from "../../scripts/migrate";
+import { databaseReachable, recreateDatabase, TEST_DB_URL } from "./testdb";
 import { runMethod } from "@/core/methods";
 import type { CommitmentSpec, Evidence } from "@/core/types";
 import { createSession, revokeSessions, validSession, verifyCredential } from "@/lib/auth";
@@ -43,7 +44,7 @@ import { confirmViolation, earlierVersionViolation, evaluate } from "@/services/
 import { loadCommitment } from "@/services/commitments";
 import { bootstrapSecrets, resetBootstrapForTests, sealValue } from "@/lib/secrets";
 
-const URL = process.env.DATABASE_URL_TEST ?? "postgres://kept@127.0.0.1:5433/kept_test";
+const URL = TEST_DB_URL;
 const TOKEN = "0x1111111111111111111111111111111111111111" as const;
 const TEAM = "0x2222222222222222222222222222222222222222" as const;
 const BUYER = "0x4444444444444444444444444444444444444444" as const;
@@ -123,28 +124,12 @@ function extractFor(page: string, months: number) {
 
 let sql: postgres.Sql;
 
-/** Skip (do not fail) when no test database is reachable, e.g. on a laptop without Postgres. */
-async function reachable(): Promise<boolean> {
-  const probe = postgres(URL.replace(/\/[^/]+$/, "/postgres"), { max: 1, connect_timeout: 3, onnotice: () => {} });
-  try {
-    await probe`select 1`;
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await probe.end({ timeout: 1 }).catch(() => {});
-  }
-}
-const DB_UP = await reachable();
-if (!DB_UP) console.warn(`[lifecycle] skipped: no Postgres at ${URL.replace(/:[^:@/]*@/, ":***@")}`);
+/** Skips locally when no test database is reachable; fails under CI=true (see ./testdb). */
+const DB_UP = await databaseReachable(URL, "lifecycle");
 
 beforeAll(async () => {
   if (!DB_UP) return;
-  const admin = postgres(URL.replace(/\/[^/]+$/, "/postgres"), { max: 1, onnotice: () => {} });
-  const dbName = URL.split("/").pop()!;
-  await admin.unsafe(`drop database if exists ${dbName} with (force)`);
-  await admin.unsafe(`create database ${dbName}`);
-  await admin.end();
+  await recreateDatabase(URL);
   await migrate(URL, () => {});
   process.env.DATABASE_URL = URL;
   resetEnvCache();
@@ -606,6 +591,56 @@ describe.skipIf(!DB_UP)("Kept lifecycle", () => {
     if (r?.replayed) {
       const [{ n }] = await sql<{ n: number }[]>`select count(*)::int as n from hindcast_runs where commitment_id = ${commitmentId}`;
       expect(n).toBe(1);
+    }
+  });
+
+  it("health reports graph configuration, graph fallback rate, the worker's last tick and the migration, keeping status ok", async () => {
+    const { GET } = await import("@/app/api/v1/health/route");
+    const saved = { l: process.env.SERV_GRAPH_LOCATE_ID, e: process.env.SERV_GRAPH_EXTRACT_ID };
+    process.env.SERV_GRAPH_LOCATE_ID = " gr_abcdef1234567 ";
+    process.env.SERV_GRAPH_EXTRACT_ID = "not-a-graph";
+    resetEnvCache();
+    try {
+      await sql`delete from serv_calls`;
+      await sql`delete from kept_heartbeats`;
+      const row = (id: string, model: string, age = "1 hour") =>
+        sql`insert into serv_calls (id, call_site, model_id, prompt_version, prompt_sha256, outcome, created_at)
+            values (${id}, 'locate', ${model}, 'v', 'h', 'ok', now() - ${age}::interval)`;
+      await row("sc_g1", "gr_abcdef1234567");
+      await row("sc_g2", "gr_abcdef1234567");
+      await row("sc_g3", "gr_abcdef1234567");
+      await row("sc_f1", "gpt-5.4-mini (graph gr_abcdef1234567 fell back)");
+      await row("sc_d1", "gpt-5.4-mini");
+      await row("sc_old", "gpt-5.4-mini (graph gr_abcdef1234567 fell back)", "3 days");
+
+      let res = await GET(new Request("http://kept.test/api/v1/health"));
+      let h = await res.json();
+      expect(res.status).toBe(200);
+      expect(h.status).toBe("ok");
+      expect(h.serv_graphs.locate).toEqual({ configured: true, id_prefix: "gr_abcd…" });
+      expect(h.serv_graphs.extract).toEqual({ configured: false, id_prefix: null });
+      expect(h.serv_graphs.classify.configured).toBe(false);
+      expect(JSON.stringify(h)).not.toContain("gr_abcdef1234567");
+      expect(h.graph_fallback_rate).toMatchObject({ graph_calls: 3, fallbacks: 1, rate: 0.25 });
+      expect(h.worker).toEqual({ last_tick_at: null, stale: true });
+      expect(h.migration.latest).toMatch(/^\d{3}_.*\.sql$/);
+      expect(h.warnings).toEqual(expect.arrayContaining([expect.stringContaining("SERV_GRAPH_EXTRACT_ID"), "no worker heartbeat recorded"]));
+
+      await sql`insert into kept_heartbeats (name, at, detail) values ('worker', now() - interval '1 hour', ${sql.json({ interval_s: 60, ok: true })})`;
+      h = await (await GET(new Request("http://kept.test/api/v1/health"))).json();
+      expect(h.worker).toMatchObject({ stale: true, stale_after_s: 300, last_tick_ok: true });
+
+      await sql`update kept_heartbeats set at = now() where name = 'worker'`;
+      res = await GET(new Request("http://kept.test/api/v1/health"));
+      h = await res.json();
+      expect(h.worker.stale).toBe(false);
+      expect(h.warnings.some((w: string) => w.includes("worker"))).toBe(false);
+    } finally {
+      for (const [k, v] of [["SERV_GRAPH_LOCATE_ID", saved.l], ["SERV_GRAPH_EXTRACT_ID", saved.e]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetEnvCache();
     }
   });
 });

@@ -21,7 +21,7 @@ What Kept is doing on Base right now:
 
 • Degen's "5M DEGEN burned every day": counted burn by burn from the burn contract
 • Alien Base's "locked forever" legacy tokens: 0 moved, verified
-• Every check: a signed receipt, anchored on Base via EAS
+• Every check: a signed, hash-chained receipt, batched for anchoring on Base via EAS
 
 ---
 

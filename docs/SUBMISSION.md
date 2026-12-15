@@ -4,7 +4,7 @@
 **Live app:** https://kept-protocol.netlify.app
 **Demo video:** [`docs/kept-film.mp4`](kept-film.mp4) (3:16, narrated motion film)
 **Repository:** https://github.com/linoxbt/Kept-Protocol (MIT)
-**Main-round demo record (Base mainnet, original deployment):** https://kept-web-production-ef47f9ac.up.railway.app/commitments/kc_01M7APJDJ4CX04CKD65F9NYQGK
+**Main-round demo record (Base mainnet):** https://kept-web-production-0628f289.up.railway.app/commitments/kc_01M7APJDJ4CX04CKD65F9NYQGK
 **Agent API (x402, Base mainnet USDC):** `GET https://kept-protocol.netlify.app/api/v1/agent/commitments?chain_id=8453&token=0x…`
 
 Built from scratch during the hackathon (first commit 12 November 2026).
@@ -25,8 +25,14 @@ from a plain-language prompt in [`graphs/`](../graphs) and called by id:
 **The graphs read; Kept's code still judges.** Every graph answer goes through the same strict schema,
 the exact-substring check on every quote, grounding of every number, date and address against the
 source, the rule-based classifier, and two classify runs that must agree. Whether a promise was kept
-is decided only by code on finalized Base blocks. If a graph run fails, that one step falls back to
-SERV Reasoning and is recorded as a fallback, never counted as a graph answer.
+is decided only by code on finalized Base blocks. If a graph run fails, Kept retries it once; if it
+fails again, that one step falls back to SERV Reasoning and is recorded as a fallback, never counted
+as a graph answer. `/api/v1/health` reports which steps run on a graph and the 24-hour fallback rate.
+
+**What guards which route.** On the graph route Kept's own guards apply: untrusted text is fenced,
+quotes must be exact and must not overlap text addressed to an AI, and every value is grounded. SERV's
+own tools (the prompt guard and Shadow Agent) are not sent to graphs, so they run only when a step
+falls back to the direct SERV Reasoning route.
 
 **Proof on every page.** Each preview shows a "How SERV answered" panel, read from Kept's metering
 of every SERV call: which graph answered each step, or that a graph failed and SERV Reasoning
@@ -49,22 +55,28 @@ or the JSON draft). Screenshot: [`docs/screens/graph-routes.png`](screens/graph-
 "we will burn 10% of supply by Q2", "vesting starts after a 6-month cliff". When those promises are
 broken, projects often quietly edit the page afterwards. Kept turns public promises into
 structured commitments, checks them against finalized Base chain data with deterministic code, and
-keeps a signed, hash-chained, Base-anchored receipt for every result. Every version of a promise is
+keeps a signed, hash-chained receipt for every result, batched for anchoring on Base. Every version of a promise is
 kept, so when a project relaxes its promise after the tokens moved, Kept flags it as a retroactive
 revision, and the breach stands.
 
-**How it uses SERV Reasoning.** SERV reads the language; code decides the facts. Three call sites:
+**How it uses SERV.** SERV reads the language; code decides the facts. Three call sites, each a
+SERV Graph Sharding graph (the live path), with SERV Reasoning as the fallback:
 
-1. **Locate** (`gpt-5.4-mini` with the `serv_prompt_guard` tool, strict JSON schema): finds every
-   commitment in a document as a verbatim quote. Code then checks each quote is an exact substring of
-   the captured source and drops anything overlapping text that addresses an AI.
-2. **Extract** (`gpt-5.4-mini-serv-kronos` with **Kronos** and the **Shadow Agent** tool): turns a quote
-   into structured fields (token, subjects, comparator, amount, window). Code grounds every number,
-   date and address against the quote, checks EIP-55 checksums and look-alike addresses, and catches
-   unit traps.
-3. **Classify ×2** (`gpt-6-luna-serv-multipath` with **Multipath**): decides which verification method
-   applies. Both runs must agree with each other and with the same policy matrix implemented in code;
-   any disagreement sends the draft to a human reviewer.
+1. **Locate** (graph `kept-locate`): finds every commitment in a document as a verbatim quote. Code
+   then checks each quote is an exact substring of the captured source and drops anything overlapping
+   text that addresses an AI.
+2. **Extract** (graph `kept-extract`): turns a quote into structured fields (token, subjects,
+   comparator, amount, window). Code grounds every number, date and address against the quote, checks
+   EIP-55 checksums and look-alike addresses, and catches unit traps.
+3. **Classify ×2** (graph `kept-classify`): decides which verification method applies. Both runs must
+   agree with each other and with the same policy matrix implemented in code; any disagreement sends
+   the draft to a human reviewer.
+
+A graph run that fails is retried once, then that call goes to SERV Reasoning directly:
+`gpt-5.4-mini` with `serv_prompt_guard` (locate), `gpt-5.4-mini-serv-kronos` with **Kronos** and
+**Shadow Agent** (extract), `gpt-6-luna-serv-multipath` with **Multipath** (classify). Those SERV
+tools run only on that fallback route; on the graph route Kept's own fences and grounding guard the
+input.
 
 SERV is never asked whether something happened onchain. Every call is metered (model, prompt
 version, tokens, latency, cost) under a daily budget, and if SERV is down, monitoring continues.
@@ -83,7 +95,9 @@ promise, and Hindcast replays all versions over the same chain history. A retroa
 flagged with the transfer it excuses, and the breach under the earlier version stands. The receipt
 format (RFC 8785 JSON, SHA-256 hash chain, EIP-191 signature, Merkle root attested on Base via EAS)
 means nobody has to trust Kept: `npm run verify-receipt` re-fetches the logs from any RPC and reruns the
-method.
+method. Anchoring batches receipts every 6 hours, or sooner at 500 pending, once the operator wallet
+holds gas; the live operator is not funded yet, so today's receipts are signed and hash-chained but
+not yet anchored.
 
 **User readiness.** It's live on Base mainnet now, with no login needed to read:
 
@@ -105,7 +119,8 @@ method.
 - **Disputes:** anyone can dispute a record; a reviewer decides, and every decision is public.
 - **Reviewer console:** review queue, manual drafts, webhooks, Grifter runs.
 - **Infrastructure:** security headers, rate limits on real client IPs, secrets encrypted at rest,
-  background jobs, append-only database tables. 97 automated tests and CI on every push.
+  background jobs, append-only database tables. 145 automated tests (100 unit, 37 integration
+  against Postgres, 8 end-to-end HTTP checks) and CI on every push.
 
 **Revenue potential.** One paid flow is live today; three more are priced for the first pilots:
 
@@ -138,21 +153,21 @@ launchpad pilot will test.
 
 ## X post draft
 
-> Built Kept for #SERVHackathon (Open Track) on @openservai SERV Reasoning.
+> Built Kept for #SERVHackathon (Open Track) on @openservai SERV Graph Sharding.
 >
-> Projects break token promises, then quietly edit the page. Kept reads the promise with SERV
-> (Kronos + Multipath + Shadow Agent), checks it against finalized Base blocks with code, and signs a
-> receipt anchored on Base. Rewrites get flagged; the breach stands.
+> Projects break token promises, then quietly edit the page. Kept reads the promise with three SERV
+> graphs, checks it against finalized Base blocks with code, and signs a hash-chained receipt.
+> Rewrites get flagged; the breach stands.
 >
 > Live on Base mainnet: https://kept-protocol.netlify.app
 
 ## Checklist (official requirements)
 
-- [x] Uses SERV Reasoning (locate, extract with Kronos and Shadow Agent, classify with Multipath),
-  verified live in production
+- [x] Uses SERV: three Graph Sharding graphs (locate, extract, classify) on the live path, with SERV
+  Reasoning (prompt guard, Kronos and Shadow Agent, Multipath) as the per-call fallback
 - [x] Public code repository (MIT)
 - [x] Demo link: https://kept-protocol.netlify.app
 - [x] Demo video: `docs/kept-film.mp4` (3:16, 1080p narrated motion film; upload it to YouTube or Loom for the form's link)
 - [x] Short write-up (above)
 - [ ] Post on X and put the post's link in the form
-- [ ] Submit at https://openserv.typeform.com/submissions02 by 15 November 2026, 23:59 UTC
+- [ ] Submit the form (https://openserv.typeform.com/submissions02)

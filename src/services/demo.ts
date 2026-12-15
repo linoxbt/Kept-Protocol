@@ -11,8 +11,12 @@
  *   rewrite  once Breached, the page is edited to allow 5,000,000 "for market making"; the change is
  *            captured and confirmed as v2, and Precedent flags the relaxation as retroactive
  *
- * Runs only when the operator is funded on DEMO_CHAIN_ID (default: the anchoring chain), and never
- * when KEPT_DEMO_AUTO=0. Nothing here touches any address other than Kept's own.
+ * Off by default: it deploys a token and sends transactions with the operator key, which spends real
+ * ETH on Base mainnet, so it runs only when KEPT_DEMO_AUTO=1 and the operator is funded on
+ * DEMO_CHAIN_ID (default: Base Sepolia, 84532, the same default as `npm run demo`; set 8453 for Base
+ * mainnet). Once started, a demo stays on the chain recorded in its state. It shares the anchoring run's advisory lock, because
+ * both sign with the same operator key and must not race for its nonce. Nothing here touches any
+ * address other than Kept's own.
  */
 import { createPublicClient, createWalletClient, getAddress, http, parseEther, parseUnits, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -21,13 +25,17 @@ import { db, type Sql } from "@/db/client";
 import { env } from "@/lib/env";
 import { openValue, sealValue } from "@/lib/secrets";
 import artifact from "@/demo/kept-demo-token.json";
-import { anchorChainId, withSessionLock } from "./anchor";
+import { withSessionLock } from "./anchor";
 import { confirmDraft, createManualDraft } from "./extractions";
 import { confirmVersion } from "./precedent";
 import { addSource, captureForSource, createProject, getProjectBySlugOrId, storeSnapshot, type SourceRow } from "./sources";
 
 export const DEMO_SLUG = "kept-demo-labs";
-const DEMO_LOCK = 7_310_002;
+/**
+ * The anchoring run's advisory lock id (ANCHOR_LOCK in ./anchor.ts). The demo takes the same lock so
+ * that the two never send from the operator key at once (a shared nonce). Keep the two values equal.
+ */
+export const OPERATOR_KEY_LOCK = 7_310_001;
 const MIN_DEPLOY_BALANCE = parseEther("0.00005");
 const TEAM_GAS = parseEther("0.00002");
 
@@ -45,8 +53,19 @@ export interface DemoState {
   version_2?: number;
 }
 
-function demoChain() {
-  const chainId = Number(process.env.DEMO_CHAIN_ID ?? anchorChainId());
+/** The live demo runs only when the operator opts in with KEPT_DEMO_AUTO=1. */
+export function demoEnabled(): boolean {
+  return env().KEPT_DEMO_AUTO;
+}
+
+/** Base Sepolia unless DEMO_CHAIN_ID says otherwise (the same default as scripts/demo.ts). */
+export const DEFAULT_DEMO_CHAIN_ID = 84532;
+
+export function demoChainId(): number {
+  return env().DEMO_CHAIN_ID ?? DEFAULT_DEMO_CHAIN_ID;
+}
+
+function demoChain(chainId: number = demoChainId()) {
   if (chainId === 8453) return { chainId, chain: base, rpc: env().BASE_RPC_URL };
   if (chainId === 84532) return { chainId, chain: baseSepolia, rpc: env().BASE_SEPOLIA_RPC_URL };
   throw new Error(`demo not supported on chain ${chainId}`);
@@ -92,20 +111,21 @@ export async function demoStatus(sql: Sql = db()): Promise<DemoState | null> {
 /** Advances the demo by at most one stage. Never throws: the demo must not stop monitoring. */
 export async function advanceDemo(sql: Sql = db()): Promise<{ stage: string; detail?: string }> {
   try {
-    if (process.env.KEPT_DEMO_AUTO === "0") return { stage: "disabled" };
+    if (!demoEnabled()) return { stage: "disabled", detail: "set KEPT_DEMO_AUTO=1 to run the live demo (it spends the operator's gas)" };
     const key = env().ANCHOR_PRIVATE_KEY as Hex | undefined;
     if (!key) return { stage: "waiting", detail: "no operator key" };
     const state = await readState(sql);
     if (state?.stage === "done") return { stage: "done" };
-    const r = await withSessionLock(sql, DEMO_LOCK, () => step(sql, key, state));
-    return r.ran ? r.value : { stage: state?.stage ?? "none", detail: "another process is running the demo" };
+    const r = await withSessionLock(sql, OPERATOR_KEY_LOCK, () => step(sql, key, state));
+    return r.ran ? r.value : { stage: state?.stage ?? "none", detail: "another process is using the operator key (anchoring or the demo)" };
   } catch (e) {
     return { stage: "error", detail: e instanceof Error ? e.message.slice(0, 300) : String(e) };
   }
 }
 
 async function step(sql: Sql, key: Hex, state: DemoState | null): Promise<{ stage: string; detail?: string }> {
-  const { chainId, chain, rpc } = demoChain();
+  // A demo already under way stays on the chain it started on, whatever the setting says now.
+  const { chainId, chain, rpc } = demoChain(state?.chain_id ?? demoChainId());
   const pub = createPublicClient({ chain, transport: http(rpc) });
   const operator = privateKeyToAccount(key);
 
@@ -160,7 +180,7 @@ async function step(sql: Sql, key: Hex, state: DemoState | null): Promise<{ stag
   }
 
   if (state.stage === "seeded") {
-    const delay = Number(process.env.DEMO_BREACH_DELAY_S ?? 1800) * 1000;
+    const delay = env().DEMO_BREACH_DELAY_S * 1000;
     if (Date.now() - Date.parse(state.seeded_at!) < delay) return { stage: "seeded", detail: "letting the first Verified receipts accumulate" };
     const team = privateKeyToAccount(await teamKey(sql));
     const wallet = createWalletClient({ chain, transport: http(rpc), account: team });

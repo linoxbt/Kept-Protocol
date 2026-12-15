@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+# Read-only token: CI only checks out and tests.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -18,14 +22,20 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U kept" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
+      # Integration tests fail (never skip) when this is unreachable, because GitHub sets CI=true.
       DATABASE_URL_TEST: postgres://kept:kept@localhost:5432/kept_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # Node 22 LTS, pinned to a minor (engines: >=22.19).
+          node-version: "22.23"
           cache: npm
       - run: npm ci
+      # Fails only on critical advisories in production dependencies; known transitive highs
+      # (ws, decode-uri-component, an old zod), mostly under @x402/paywall's wallet connectors,
+      # need breaking upgrades upstream.
+      - run: npm audit --omit=dev --audit-level=critical
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test

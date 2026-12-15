@@ -50,3 +50,6 @@ coverage/
 .secrets/
 netlify-edge/
 media-out/
+
+# Netlify CLI link state (local only)
+.netlify/
