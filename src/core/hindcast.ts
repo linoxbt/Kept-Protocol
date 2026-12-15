@@ -36,6 +36,11 @@ export interface HindcastLane {
   version: number;
   points: HindcastPoint[];
   changes: HindcastChange[];
+  /**
+   * First sample at which the evidence shows a violation that would be a breach. With confirmation
+   * "replay" the lane itself shows At risk there (a replay is never re-confirmed on a second
+   * provider); this marks where a live check would then have asked the second provider.
+   */
   firstBreachedAt: number | null;
   firstVerifiedFinalAt: number | null;
 }
@@ -104,7 +109,9 @@ export function runHindcast(
         changes.push({ t, from: prev, to: decision.status, reason: decision.reason, txHash: trigger?.txHash });
         prev = decision.status;
       }
-      if (decision.status === "breached" && firstBreachedAt === null) firstBreachedAt = t;
+      const breachHere =
+        decision.status === "breached" || (opts.confirmation === "replay" && result.outcome === "violated" && deriveStatus(v.spec, result, "confirmed").status === "breached");
+      if (breachHere && firstBreachedAt === null) firstBreachedAt = t;
       if (decision.status === "verified" && decision.final && firstVerifiedFinalAt === null) firstVerifiedFinalAt = t;
     }
     return { version: v.version, points, changes, firstBreachedAt, firstVerifiedFinalAt };
