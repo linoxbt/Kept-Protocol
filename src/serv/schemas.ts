@@ -11,12 +11,14 @@ const CATEGORY_HINTS = ["token_lock", "vesting", "burn", "treasury", "governance
  * Limits are applied by trimming, not by rejecting: a page that legitimately contains many
  * injection sentences (or many promises) must still produce drafts. Rejecting the whole output let
  * a project hide its own commitments by stuffing its page with "ignore previous instructions".
- * Over-long quotes are dropped (they would not be a single promise), extra items are cut.
+ * Extra items are cut. Over-long quotes (they would not be a single promise) are kept here and
+ * dropped by the pipeline, which records each one in dropped_spans.
  */
+export const MAX_QUOTE_CHARS = 1200;
 export const LocateOut = z.object({
   spans: z
     .array(z.object({ quote: z.string().min(1), category_hint: z.enum(CATEGORY_HINTS) }))
-    .transform((spans) => spans.filter((s) => s.quote.length <= 1200).slice(0, 12)),
+    .transform((spans) => spans.slice(0, 24)),
   instructions_detected: z.boolean(),
   injection_quotes: z.array(z.string()).transform((q) => q.slice(0, 10)),
 });

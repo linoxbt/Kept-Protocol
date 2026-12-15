@@ -7,7 +7,7 @@ import { toBaseUnits } from "@/core/amounts";
 import { describeCondition } from "@/core/describe";
 import { CommitmentSpec, type AttributionLevel, type MethodId } from "@/core/types";
 import type { ExtractOut } from "@/serv/schemas";
-import { checksum } from "./validate";
+import { blockingFlags, checksum } from "./validate";
 
 export const BURN_ADDRESSES = ["0x0000000000000000000000000000000000000000", "0x000000000000000000000000000000000000dEaD"] as const;
 
@@ -19,6 +19,12 @@ export interface ConfirmInput {
   excerpt: string;
   attribution: Record<string, { level: AttributionLevel; evidence: string | null; confirmed_by: string | null }>;
   internal_addresses?: string[];
+  /**
+   * Flags Kept's own checks raised on the fields being confirmed. Any blocking flag (unit mismatch,
+   * third-party address, invalid amount, a value borrowed from the surrounding text, adjacent
+   * injection) makes the spec refuse to build.
+   */
+  flags?: string[];
 }
 
 export function addMonthsUtc(isoDate: string, months: number): Date {
@@ -39,6 +45,8 @@ const isoMidnight = (date: string) => `${date.slice(0, 10)}T00:00:00.000Z`;
 export function buildSpec(input: ConfirmInput): { spec: CommitmentSpec | null; errors: string[] } {
   const f = input.fields;
   const errors: string[] = [];
+  const blocked = blockingFlags([...(input.flags ?? []), ...f.ambiguity_flags]);
+  if (blocked.length) errors.push(`unresolved blocking flag(s): ${blocked.join(", ")}; the fields may not say what the promise says`);
   const derived = [...f.derived];
   const token = checksum(input.token.address);
   if (!token) errors.push("token address is missing or invalid");

@@ -10,11 +10,19 @@
  *   SERV_GRAPH_CLASSIFY_ID  classify (apply the verification policy matrix)
  *
  * The graph's answer goes through exactly the same Zod schema, substring and grounding checks as
- * the direct route: a graph is a better reader, never a judge. If a graph run fails (a beta graph
- * can return 502 "Graph run failed"), the call falls back to the direct SERV Reasoning route, and
- * the response says so, so metering and the status page show which route answered.
+ * the direct route: a graph is a better reader, never a judge. A graph run carries no serv_* tools:
+ * prompt guard and Shadow Agent run only on the direct route, so a graph answer is recorded with
+ * zero tools and is not charged the tools multiplier. Kept's own injection detection, redaction
+ * and grounding checks apply on both routes.
+ *
+ * If a graph run fails (a beta graph can return 502 "Graph run failed"), it is retried once; a 429
+ * is retried once after a backoff (Retry-After capped at 30 s); other failures, and a graph answer
+ * that fails Kept's schema (see the pipeline's forceDirect retry), fall back to the direct SERV
+ * Reasoning route, and the response says so with the reason, so metering and the status page show
+ * which route answered and why.
  */
-import { ServError, type CallSite, type ServClient, type ServRequest, type ServResponse } from "./client";
+import { backoffMs, ServError, type CallSite, type ServClient, type ServRequest, type ServResponse } from "./client";
+import { graphPromptFor } from "./graph-prompts";
 
 export type GraphIds = Partial<Record<CallSite, string>>;
 
@@ -41,16 +49,17 @@ export function graphIdsFromEnv(source: Record<string, string | undefined> = pro
  * first system message) as text or a JSON object, and its script nodes look fields up by name. Kept
  * fences untrusted text as <<<NAME ... NAME>>> for the direct route; for a graph the same parts
  * become one JSON object keyed by those names ({"EXCERPT": ..., "CONTEXT": ..., "PROJECT": {...}}),
- * which the graph prompts in graphs/*.prompt.md name exactly. A part that holds JSON (PROJECT) is
- * passed as an object. Input with no fences (classify already sends a JSON draft) is passed as is.
- * Kept's own prompt is not sent: the graph was built from it.
+ * which the graph prompts in graphs/*.prompt.md name exactly. Only PROJECT, which Kept writes itself,
+ * is passed as an object; every other part is source text and stays a string even when it looks like
+ * JSON. Input with no fences (classify already sends a JSON draft) is passed as is. Kept's own prompt
+ * is not sent: the graph was built from it.
  */
 export function graphInput(user: string): string {
   const parts: Record<string, unknown> = {};
   for (const m of user.matchAll(/<<<([A-Z]+)\n([\s\S]*?)\n\1>>>/g)) {
     const [, name, body] = m;
     let value: unknown = body;
-    if (/^\s*[{[]/.test(body)) {
+    if (name === "PROJECT") {
       try {
         value = JSON.parse(body);
       } catch {
@@ -137,26 +146,55 @@ export class GraphRoutingClient implements ServClient {
 
   async complete(req: ServRequest): Promise<ServResponse> {
     const graphId = this.graphFor(req.callSite);
-    if (!graphId) return { ...(await this.direct.complete(req)), route: "direct" };
+    if (!graphId) return { ...(await this.direct.complete(req)), route: "direct", servTools: req.servTools.length };
+    if (req.forceDirect) return this.fallBack(req, graphId, req.forceDirect.graphError, 0);
     let graphError = "";
     let failedRuns = 0;
     // A beta graph run can fail transiently ("Graph run failed. Please retry."), so an upstream
-    // failure gets one more try before the step falls back. Other failures fall back at once.
+    // failure gets one more try, and a 429 one more try after a backoff, before the step falls back.
+    // Other failures (not found, bad request, timeout) fall back at once.
     for (let attempt = 0; attempt < 2; attempt++) {
+      const logged = await req.attempts?.begin("graph", graphId);
       try {
         const res = await this.runGraph(graphId, req);
-        return { ...res, retries: res.retries + failedRuns };
+        if (logged) logged.ok = true;
+        const prompt = graphPromptFor(req.callSite, graphId);
+        return { ...res, retries: res.retries + failedRuns, servTools: 0, graphPrompt: { version: prompt.version, sha256: prompt.sha256 } };
       } catch (e) {
-        if (e instanceof ServError && e.kind === "auth") throw e;
-        graphError = e instanceof Error ? e.message : String(e);
+        const err = e instanceof ServError ? e : new ServError(String(e), "upstream");
+        if (logged) {
+          logged.error = err.message;
+          if (err.kind === "rate_limited") logged.billed = false;
+        }
+        if (err.kind === "auth" || err.kind === "budget") throw this.tag(err, req, graphId, graphError || err.message, "graph");
+        graphError = err.message;
         failedRuns++;
-        if (!(e instanceof ServError && e.kind === "upstream") || attempt === 1) break;
-        await new Promise((r) => setTimeout(r, this.retryDelayMs));
+        const retryable = err.kind === "upstream" || err.kind === "rate_limited";
+        if (!retryable || attempt === 1) break;
+        await sleep(err.kind === "rate_limited" ? backoffMs(0, err instanceof GraphRateLimited ? err.retryAfter : null) : this.retryDelayMs);
       }
     }
-    const res = await this.direct.complete(req);
-    // Failed graph runs may still have been billed, so each counts as one more retry.
-    return { ...res, retries: res.retries + failedRuns, route: "direct", graphId, graphError };
+    return this.fallBack(req, graphId, graphError, failedRuns);
+  }
+
+  /** The direct route answers for a graph that failed; the response keeps the graph id and reason. */
+  private async fallBack(req: ServRequest, graphId: string, graphError: string, failedRuns: number): Promise<ServResponse> {
+    try {
+      const res = await this.direct.complete(req);
+      // Failed graph runs may still have been billed, so each counts as one more retry.
+      return { ...res, retries: res.retries + failedRuns, route: "direct", graphId, graphError, servTools: req.servTools.length };
+    } catch (e) {
+      const err = e instanceof ServError ? e : new ServError(String(e), "upstream");
+      throw this.tag(err, req, graphId, graphError, "direct");
+    }
+  }
+
+  private tag(err: ServError, req: ServRequest, graphId: string, graphError: string, route: "graph" | "direct"): ServError {
+    err.route = route;
+    err.graphId = graphId;
+    err.graphError = graphError;
+    err.attempts = req.attempts?.attempts ?? err.attempts;
+    return err;
   }
 
   private async post(body: object): Promise<Response> {
@@ -178,6 +216,7 @@ export class GraphRoutingClient implements ServClient {
     // Some graphs do not accept text.format; retry once without it (the graph's own output schema applies).
     if (res.status === 400) res = await this.post(graphRequestBody(graphId, req, false));
     if (res.status === 401 || res.status === 403) throw new ServError("SERV rejected the API key", "auth", res.status);
+    if (res.status === 429) throw new GraphRateLimited(`graph ${graphId} 429: rate limited`, res.headers.get("retry-after"));
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
       throw new ServError(`graph ${graphId} ${res.status}: ${detail.slice(0, 200)}`, res.status >= 500 ? "upstream" : "bad_request", res.status);
@@ -187,3 +226,15 @@ export class GraphRoutingClient implements ServClient {
     return parseGraphResponse(graphId, json, Date.now() - t0);
   }
 }
+
+/** A 429 from a graph: rate limited (backed off and retried), never a bad request. */
+export class GraphRateLimited extends ServError {
+  constructor(
+    message: string,
+    readonly retryAfter: string | null,
+  ) {
+    super(message, "rate_limited", 429);
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

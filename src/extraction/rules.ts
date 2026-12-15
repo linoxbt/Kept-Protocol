@@ -4,6 +4,7 @@
  * review. The method a draft finally gets is always one registered here.
  */
 import type { ClassifyOut, ExtractOut } from "@/serv/schemas";
+import { blockingFlags } from "./validate";
 
 export interface RuleDecision {
   verifiability: ClassifyOut["verifiability"];
@@ -13,9 +14,16 @@ export interface RuleDecision {
 
 const EXTERNAL = /\b(audit|audited|partnership|listing|listed on|exchange|kyc|regulat|license)\w*/i;
 
-export function classifyByRules(d: ExtractOut, excerpt: string): RuleDecision {
+/**
+ * `codeFlags` are the flags Kept's own checks raised on the draft (grounding, units, attribution).
+ * R0 comes right after R1: a blocking flag (see BLOCKING_FLAGS) means the fields may not say what the
+ * promise says, so no method is chosen until a reviewer resolves it. The model never sees these
+ * flags, so on such a draft the model's answer disagrees with the rules by design.
+ */
+export function classifyByRules(d: ExtractOut, excerpt: string, codeFlags: Iterable<string> = []): RuleDecision {
   const flags = new Set(d.ambiguity_flags);
   if (d.category === "other" || flags.has("NOT_A_COMMITMENT")) return { verifiability: "not_verifiable", method_id: "none", rule: "R1" };
+  if (blockingFlags([...codeFlags, ...flags]).length) return { verifiability: "partial", method_id: "none", rule: "R0" };
   if (d.amount_unit === "usd") return { verifiability: "partial", method_id: "none", rule: "R2" };
   if (d.category === "treasury" || d.category === "governance" || d.category === "fee_distribution")
     return { verifiability: "partial", method_id: "none", rule: "R3" };

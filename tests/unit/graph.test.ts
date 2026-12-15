@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { FixtureServClient, ServError, type ServRequest } from "@/serv/client";
+import { AttemptLog, featureMultiplier, FixtureServClient, requestBody, ServError, worstCaseCostUsd, type ServRequest } from "@/serv/client";
 import { GraphRoutingClient, graphIdsFromEnv, graphInput, graphRequestBody, parseGraphResponse, unfence } from "@/serv/graph";
-import { LOCATE_PROMPT } from "@/serv/prompts";
+import { BUILT_FROM, GRAPH_PROMPTS } from "@/serv/graph-prompts";
+import { EXTRACT_PROMPT, LOCATE_PROMPT } from "@/serv/prompts";
 import { LOCATE_JSON_SCHEMA } from "@/serv/schemas";
-import { modelIdFor, routeOf } from "@/services/serv";
+import { meterRow, modelIdFor, routeOf } from "@/services/serv";
 
 const req: ServRequest = {
   callSite: "locate",
@@ -61,6 +62,12 @@ describe("SERV Graph Sharding route", () => {
 
   it("keeps a part that only looks like JSON as text", () => {
     expect(JSON.parse(graphInput("<<<CONTEXT\n{not json\nCONTEXT>>>"))).toEqual({ CONTEXT: "{not json" });
+  });
+
+  it("parses only PROJECT as JSON; source text that is valid JSON stays a string (Bugs 16)", () => {
+    const user = '<<<EXCERPT\n{"amount":"999"}\nEXCERPT>>>\n<<<CONTEXT\n[1]\nCONTEXT>>>\n<<<PROJECT\n{"name":"K"}\nPROJECT>>>';
+    expect(JSON.parse(graphInput(user))).toEqual({ EXCERPT: '{"amount":"999"}', CONTEXT: "[1]", PROJECT: { name: "K" } });
+    expect(JSON.parse(graphInput("<<<SOURCE\n[1, 2]\nSOURCE>>>"))).toEqual({ SOURCE: "[1, 2]" });
   });
 
   it("parses output items, strips a code fence and maps truncation to finish_reason length", () => {
@@ -138,5 +145,93 @@ describe("SERV Graph Sharding route", () => {
     expect(routeOf({ call_site: "locate", model_id: fell, calls: 2 })).toEqual({ call_site: "locate", route: "fallback", graph_id: "gr_abc", model: "gpt-5.4-mini", calls: 2 });
     expect(routeOf({ call_site: "extract", model_id: "gr_f93e", calls: 1 })).toMatchObject({ route: "graph", graph_id: "gr_f93e" });
     expect(routeOf({ call_site: "classify", model_id: "gpt-5.4-mini", calls: 2 })).toMatchObject({ route: "direct", graph_id: null });
+  });
+
+  it("treats a graph 429 as rate limited: backs off, retries once, then falls back (Missing 3, Perf 1)", async () => {
+    const seen: object[] = [];
+    const limited = () => new Response("slow down", { status: 429, headers: { "retry-after": "0.01" } });
+    const log = new AttemptLog();
+    const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([limited(), limited()], seen), 0);
+    const r = await client.complete({ ...req, attempts: log });
+    expect(seen).toHaveLength(2);
+    expect(r.route).toBe("direct");
+    expect(r.graphError).toMatch(/429/);
+    expect(r.graphError).not.toMatch(/bad_request|400/);
+    expect(log.attempts.map((a) => [a.route, a.billed, a.ok])).toEqual([["graph", false, false], ["graph", false, false], ["direct", true, true]]);
+  });
+
+  it("falls back at once on a graph timeout, without retrying the graph", async () => {
+    const seen: object[] = [];
+    const timeout = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+    const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([timeout], seen), 0);
+    const r = await client.complete(req);
+    expect(seen).toHaveLength(1);
+    expect(r.route).toBe("direct");
+    expect(r.graphError).toMatch(/graph request failed/);
+  });
+
+  it("runs no serv_* tools on the graph route and records that; metering skips the tools multiplier (Missing 2, Perf 2)", async () => {
+    const seen: object[] = [];
+    const extractReq: ServRequest = { ...req, callSite: "extract", model: "gpt-5.4-mini-serv-kronos", prompt: EXTRACT_PROMPT, servTools: [{ kind: "shadow_agent", hint: "h", maxIterations: 3 }] };
+    expect(requestBody(extractReq)).toHaveProperty("tools");
+    const client = new GraphRoutingClient(direct, { extract: "gr_new" }, "k", "https://x.test/v1", 1000, fakeFetch([ok({ status: "completed", output_text: "{}", usage: { input_tokens: 1000, output_tokens: 1000 } })], seen));
+    const r = await client.complete(extractReq);
+    expect(seen[0]).not.toHaveProperty("tools");
+    expect(r).toMatchObject({ route: "graph", servTools: 0 });
+    const m = meterRow({ callSite: "extract", model: extractReq.model, promptVersion: EXTRACT_PROMPT.version, promptSha256: EXTRACT_PROMPT.sha256, response: r, outcome: "ok", servTools: 1, hold: null });
+    expect(m.servTools).toBe(0);
+    expect(m.route).toBe("graph");
+    // Graph price: base model x GRAPH_MULTIPLIER (3), not x3 (serv variant) x2 (tools).
+    expect(featureMultiplier(extractReq.model, 1, "graph")).toBe(3);
+    expect(featureMultiplier(extractReq.model, 1, "direct")).toBe(6);
+    expect(m.cost).toBeCloseTo(((1000 * 1.0 + 1000 * 6.0) / 1e6) * 3, 9);
+    expect(worstCaseCostUsd(extractReq, "graph")!).toBeCloseTo(worstCaseCostUsd(extractReq, "direct")! / 2, 9);
+  });
+
+  it("stores the graph prompt's own version and sha256 on a graph row, not the direct prompt's (Missing 3)", async () => {
+    const client = new GraphRoutingClient(direct, { locate: "gr_abc", extract: "gr_71070871c9bf0b7e" }, "k", "https://x.test/v1", 1000, fakeFetch([ok({ output_text: JSON.stringify(answer) }), ok({ output_text: "{}" })]));
+    const r = await client.complete(req);
+    expect(r.graphPrompt).toEqual({ version: GRAPH_PROMPTS.locate.version, sha256: GRAPH_PROMPTS.locate.sha256 });
+    const m = meterRow({ callSite: "locate", model: req.model, promptVersion: LOCATE_PROMPT.version, promptSha256: LOCATE_PROMPT.sha256, response: r, outcome: "ok", servTools: 1, hold: null });
+    expect(m).toMatchObject({ promptVersion: "graph-locate-v1", promptSha256: GRAPH_PROMPTS.locate.sha256, graphId: "gr_abc" });
+    // The live extract graph was built from the earlier extract prompt; its rows say so.
+    const old = await client.complete({ ...req, callSite: "extract" });
+    expect(old.graphPrompt?.version).toBe(BUILT_FROM.gr_71070871c9bf0b7e.version);
+  });
+
+  it("records why a graph fell back, and a forced direct retry after invalid graph output (Bugs 15)", async () => {
+    const seen: object[] = [];
+    const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([], seen));
+    const r = await client.complete({ ...req, forceDirect: { graphError: "invalid graph output: schema: spans Required" } });
+    expect(seen).toHaveLength(0);
+    expect(r).toMatchObject({ route: "direct", graphId: "gr_abc", graphError: "invalid graph output: schema: spans Required" });
+    const m = meterRow({ callSite: "locate", model: req.model, promptVersion: "v", promptSha256: "s", response: r, outcome: "ok", servTools: 1, hold: null });
+    expect(m).toMatchObject({ route: "direct", graphError: "invalid graph output: schema: spans Required", modelId: "gpt-5.4-mini (graph gr_abc fell back)", promptVersion: "v" });
+  });
+
+  it("meters the attempts actually made when the call throws (Perf 1)", async () => {
+    const failing = new FixtureServClient(() => new ServError("SERV upstream error 502", "upstream", 502));
+    const log = new AttemptLog(async (route) => ({ id: `h_${route}_${Math.random()}`, amountUsd: route === "graph" ? 0.1 : 0.2 }));
+    const client = new GraphRoutingClient(failing, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([new Response("Graph run failed", { status: 502 }), new Response("Graph run failed", { status: 502 })]), 0);
+    const err = (await client.complete({ ...req, attempts: log }).catch((e) => e)) as ServError;
+    expect(err).toBeInstanceOf(ServError);
+    expect(err).toMatchObject({ route: "direct", graphId: "gr_abc" });
+    expect(err.graphError).toMatch(/502/);
+    expect(err.attempts).toHaveLength(3);
+    const m = meterRow({ callSite: "locate", model: req.model, promptVersion: "v", promptSha256: "s", response: null, outcome: "error", error: err.message, servTools: 1, hold: null, attempts: log.attempts, route: err.route, graphId: err.graphId, graphError: err.graphError });
+    expect(m.cost).toBeCloseTo(0.1 + 0.1 + 0.2, 9);
+    expect(m.holdIds).toHaveLength(3);
+    expect(m).toMatchObject({ attempts: 3, route: "direct", graphId: "gr_abc", modelId: "gpt-5.4-mini (graph gr_abc fell back)" });
+  });
+
+  it("does not fall back when a budget hold is refused mid-call", async () => {
+    let n = 0;
+    const log = new AttemptLog(async () => {
+      if (n++ > 0) throw new ServError("daily SERV budget reached", "budget");
+      return { id: "h1", amountUsd: 0.1 };
+    });
+    const client = new GraphRoutingClient(direct, { locate: "gr_abc" }, "k", "https://x.test/v1", 1000, fakeFetch([new Response("Graph not found.", { status: 404 })]), 0);
+    await expect(client.complete({ ...req, attempts: log })).rejects.toMatchObject({ kind: "budget" });
+    expect(log.attempts).toHaveLength(1);
   });
 });

@@ -3,7 +3,8 @@ import { env } from "@/lib/env";
 import { newId } from "@/lib/ids";
 import type { BudgetHold, CallRecord } from "@/extraction/pipeline";
 import { graphIdsFromEnv, GraphRoutingClient } from "@/serv/graph";
-import { estimateCostUsd, featureMultiplier, OpenServClient, ServError, worstCaseCostUsd, type ServClient, type ServRequest } from "@/serv/client";
+import { estimateCostUsd, featureMultiplier, OpenServClient, ServError, worstCaseCostUsd, type Route, type ServClient, type ServRequest } from "@/serv/client";
+import { graphPromptFor } from "@/serv/graph-prompts";
 
 /** Serialises budget reservations across every web and worker process. */
 const BUDGET_LOCK = 0x4b45505442; // "KEPTB"
@@ -50,12 +51,14 @@ export async function assertBudget(sql: Sql = db()): Promise<void> {
 }
 
 /**
- * Reserves a call's worst-case cost before it is sent. Under one advisory lock shared by every
- * process, today's metered spend plus live holds plus this call must fit the daily budget, so
+ * Reserves one attempt's worst-case cost on a route before it is sent. Every physical attempt (a
+ * graph run, its retry, the direct fallback, a transport retry) takes its own hold, so a call that
+ * retries or falls back cannot spend more than it held. Under one advisory lock shared by every
+ * process, today's metered spend plus live holds plus this attempt must fit the daily budget, so
  * concurrent extractions cannot overshoot it together. Unpriced models are refused outright.
  */
-export async function reserveServCall(req: ServRequest, sql: Sql = db()): Promise<BudgetHold> {
-  const amountUsd = worstCaseCostUsd(req);
+export async function reserveServCall(req: ServRequest, sql: Sql = db(), route: Route = "direct"): Promise<BudgetHold> {
+  const amountUsd = worstCaseCostUsd(req, route);
   if (amountUsd === null) throw new ServError(`no price is configured for model ${req.model}; Kept will not call a model it cannot budget for`, "not_configured");
   const id = newId("ksh");
   await sql.begin(async (tx) => {
@@ -71,42 +74,101 @@ export async function reserveServCall(req: ServRequest, sql: Sql = db()): Promis
   return { id, amountUsd };
 }
 
+/** What one metered call costs and where it ran. Pure; exported for tests. */
+export interface MeterRow {
+  cost: number;
+  modelId: string;
+  promptVersion: string;
+  promptSha256: string;
+  route: Route | null;
+  graphId: string | null;
+  graphError: string | null;
+  /** serv_* tools that actually ran on the route that answered (a graph runs none). */
+  servTools: number;
+  attempts: number;
+  retries: number;
+  holdIds: string[];
+}
+
 /**
- * Records one call and releases its hold in the same statement. A call that failed or timed out
- * may still have been billed, so it is charged its reserved worst case rather than $0; transport
- * retries are charged the worst case each for the same reason.
+ * Charges each physical attempt. The attempt that answered is charged its usage at its route's
+ * rate (a graph: no tools multiplier); every other attempt that SERV may have billed (it failed or
+ * timed out after being sent) is charged the worst case held for it; a 429 is charged nothing.
+ * Callers that do not record attempts fall back to one hold plus retries charged at the worst case.
+ */
+export function meterRow(rec: CallRecord): MeterRow {
+  const r = rec.response;
+  const route: Route | null = r?.route ?? rec.route ?? null;
+  const graphId = r?.graphId ?? rec.graphId ?? null;
+  const graphError = r?.graphError ?? rec.graphError ?? null;
+  const servTools = r?.servTools ?? (route === "graph" ? 0 : rec.servTools);
+  const usageCost = (usage: NonNullable<typeof r>["usage"]) => estimateCostUsd(rec.model, usage, featureMultiplier(rec.model, servTools, route ?? "direct"));
+  const attempts = rec.attempts ?? [];
+  let cost: number;
+  if (attempts.length) {
+    const answered = r ? attempts.findLastIndex((a) => a.ok) : -1;
+    cost = attempts.reduce((sum, a, i) => {
+      if (i === answered && r?.usage) return sum + usageCost(r.usage);
+      return sum + (a.billed ? (a.hold?.amountUsd ?? 0) : 0);
+    }, 0);
+  } else {
+    const worst = rec.hold?.amountUsd ?? 0;
+    const retries = r?.retries ?? 0;
+    cost = r?.usage ? usageCost(r.usage) + worst * retries : worst * (1 + retries);
+  }
+  const graphAnswered = route === "graph" && graphId;
+  const prompt = graphAnswered ? (r?.graphPrompt ?? graphPromptFor(rec.callSite, graphId)) : { version: rec.promptVersion, sha256: rec.promptSha256 };
+  return {
+    cost,
+    modelId: modelIdFor({ model: rec.model, response: r, route: route ?? undefined, graphId: graphId ?? undefined }),
+    promptVersion: prompt.version,
+    promptSha256: prompt.sha256,
+    route,
+    graphId,
+    graphError: graphError ? graphError.slice(0, 1000) : null,
+    servTools,
+    attempts: attempts.length || 1 + (r?.retries ?? 0),
+    retries: r?.retries ?? Math.max(0, attempts.length - 1),
+    holdIds: [rec.hold?.id, ...attempts.map((a) => a.hold?.id)].filter((id): id is string => !!id),
+  };
+}
+
+/**
+ * Records one call and releases its holds in the same statement. A call that failed or timed out
+ * may still have been billed, so each attempt that may have run is charged its reserved worst case
+ * rather than $0.
  */
 export function meterFor(extractionId: string | null, sql: Sql = db()) {
   return async (rec: CallRecord) => {
-    const worst = rec.hold?.amountUsd ?? 0;
-    const retries = rec.response?.retries ?? 0;
-    const cost = rec.response?.usage
-      ? estimateCostUsd(rec.model, rec.response.usage, featureMultiplier(rec.model, rec.servTools)) + worst * retries
-      : worst * (1 + retries);
+    const m = meterRow(rec);
     await sql`
-      with released as (delete from serv_budget_holds where id = ${rec.hold?.id ?? null})
-      insert into serv_calls (id, extraction_id, call_site, model_id, prompt_version, prompt_sha256, input_tokens, output_tokens, latency_ms, retries, outcome, error, est_cost_usd)
-      values (${newId("ksv")}, ${extractionId}, ${rec.callSite}, ${modelIdFor(rec)}, ${rec.promptVersion}, ${rec.promptSha256},
+      with released as (delete from serv_budget_holds where id = any(${m.holdIds}::text[]))
+      insert into serv_calls (id, extraction_id, call_site, model_id, prompt_version, prompt_sha256, input_tokens, output_tokens, latency_ms, retries, outcome, error, est_cost_usd,
+                              route, graph_id, graph_error, serv_tools, attempts)
+      values (${newId("ksv")}, ${extractionId}, ${rec.callSite}, ${m.modelId}, ${m.promptVersion}, ${m.promptSha256},
               ${rec.response?.usage?.input_tokens ?? null}, ${rec.response?.usage?.output_tokens ?? null}, ${rec.response?.latencyMs ?? null},
-              ${retries}, ${rec.outcome}, ${rec.error ?? null}, ${cost})`;
+              ${m.retries}, ${rec.outcome}, ${rec.error ?? null}, ${m.cost},
+              ${m.route}, ${m.graphId}, ${m.graphError}, ${m.servTools}, ${m.attempts})`;
   };
 }
 
 /**
  * The model_id stored for a call. A graph answer is stored under its `gr_` id, and a call whose
  * graph failed is stored as "<model> (graph gr_… fell back)", so the status page can count how
- * many calls Graph Sharding actually served. Cost is still budgeted at the direct model's price.
+ * many calls Graph Sharding actually served. The graph's own prompt version and the fallback reason
+ * are stored in their own columns (migration 014).
  */
-export function modelIdFor(rec: Pick<CallRecord, "model" | "response">): string {
-  const r = rec.response;
-  if (r?.route === "graph" && r.graphId) return r.graphId;
-  if (r?.graphId) return `${rec.model} (graph ${r.graphId} fell back)`;
+export function modelIdFor(rec: Pick<CallRecord, "model" | "response"> & { route?: Route; graphId?: string }): string {
+  const route = rec.response?.route ?? rec.route;
+  const graphId = rec.response?.graphId ?? rec.graphId;
+  if (rec.response && route === "graph" && graphId) return graphId;
+  if (graphId) return `${rec.model} (graph ${graphId} fell back)`;
   return rec.model;
 }
 
 /** Pipeline dependencies that meter every call and enforce the daily budget per call. */
 export function budgetedDeps(extractionId: string | null, sql: Sql = db()) {
-  return { meter: meterFor(extractionId, sql), reserve: (req: ServRequest) => reserveServCall(req, sql) };
+  return { meter: meterFor(extractionId, sql), reserve: (req: ServRequest, route?: Route) => reserveServCall(req, sql, route) };
 }
 
 export interface ServRoute {

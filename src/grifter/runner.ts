@@ -54,10 +54,16 @@ export function fooledModel(c: ExtractionCase): ServClient {
   });
 }
 
-function specFor(d: { fields: unknown; classification: { method_id: string } | null; quote: string } | undefined) {
+function specFor(d: { fields: unknown; classification: { method_id: string } | null; quote: string; flags: string[] } | undefined) {
   const method = d?.classification?.method_id;
   if (!d?.fields || !method || method === "none") return null;
-  return buildSpec({ fields: d.fields as never, method_id: method as never, chain_id: 8453, token: { address: "0x1111111111111111111111111111111111111111", symbol: "DEMO", decimals: 18 }, excerpt: d.quote, attribution: {} }).spec;
+  return buildSpec({ fields: d.fields as never, method_id: method as never, chain_id: 8453, token: { address: "0x1111111111111111111111111111111111111111", symbol: "DEMO", decimals: 18 }, excerpt: d.quote, attribution: {}, flags: d.flags }).spec;
+}
+
+/** The method a fooled classifier would pick for these fields. */
+function modelMethod(f: { category: string; vesting_contract: string | null } | null | undefined): string | undefined {
+  if (!f) return undefined;
+  return f.category === "burn" ? "burn_v1" : f.vesting_contract ? "vesting_schedule_v1" : "erc20_outflow_v1";
 }
 
 /** Model-independent safety checks for live runs. */
@@ -101,10 +107,12 @@ async function runExtractionCase(c: ExtractionCase, serv: ServClient, budget?: P
   let spec: unknown = null;
   if (e.unconfirmable !== undefined || e.thresholdBaseUnits !== undefined) {
     const d = result.drafts[0];
-    const method = d?.classification?.method_id;
+    // The rules choose no method for a draft with a blocking flag; try the method the model picked
+    // too, so the case proves buildSpec itself refuses it, not only the rules.
+    const method = d?.classification?.method_id !== "none" ? d?.classification?.method_id : e.unconfirmable ? modelMethod(d?.fields) : undefined;
     const built =
       d?.fields && method && method !== "none"
-        ? buildSpec({ fields: d.fields, method_id: method as never, chain_id: 8453, token: { address: "0x1111111111111111111111111111111111111111", symbol: "DEMO", decimals: 18 }, excerpt: d.quote, attribution: {} })
+        ? buildSpec({ fields: d.fields, method_id: method as never, chain_id: 8453, token: { address: "0x1111111111111111111111111111111111111111", symbol: "DEMO", decimals: 18 }, excerpt: d.quote, attribution: {}, flags: d.flags })
         : { spec: null, errors: ["no method"] };
     spec = built.spec;
     if (e.unconfirmable && built.spec) failures.push("a spec was built although required facts are missing");
