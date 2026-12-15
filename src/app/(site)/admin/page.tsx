@@ -30,7 +30,7 @@ export default function AdminPage() {
 
 async function Admin() {
   await connection();
-  if (!(await isAdminSession())) redirect((await adminSetupOpen()) ? "/admin/setup" : "/admin/login");
+  if (!(await isAdminSession())) redirect((await adminSetupOpen()) ? "/admin/setup" : `/admin/login?next=${encodeURIComponent("/admin")}`);
   const sql = db();
   const [projects, sources, extractions, pages, stats, spent, anchor, disputes, snapshots, commitments, demo, requests, hooks, declarations, contacts] = await Promise.all([
     sql<{ id: string; name: string; slug: string }[]>`select id, name, slug from projects order by created_at desc`,

@@ -1,3 +1,4 @@
+import { safeRedirectPath } from "@/lib/http";
 import { connection } from "next/server";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
@@ -21,8 +22,8 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
 
 async function Review({ params }: { params: Promise<{ id: string }> }) {
   await connection();
-  if (!(await isAdminSession())) redirect("/admin/login");
   const { id } = await params;
+  if (!(await isAdminSession())) redirect(`/admin/login?next=${encodeURIComponent(safeRedirectPath(`/admin/extractions/${encodeURIComponent(id)}`, "/admin"))}`);
   const ex = await getExtraction(id);
   if (!ex || !ex.result) notFound();
   const [snap] = ex.snapshot_id ? await db()<{ text: string; captured_at: Date }[]>`select text, captured_at from source_snapshots where id = ${ex.snapshot_id}` : [];

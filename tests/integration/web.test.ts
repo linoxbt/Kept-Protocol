@@ -10,6 +10,7 @@ import { closeDb, db } from "@/db/client";
 import { resetEnvCache } from "@/lib/env";
 import { createSession, isAdminRequest, resetSessionEpochCache, validSession, verifyCredential } from "@/lib/auth";
 import { GET as getExtractionRoute } from "@/app/api/v1/extractions/[id]/route";
+import { POST as loginRoute } from "@/app/api/admin/login/route";
 import { limitPeer, PEER_LIMIT_FACTOR } from "@/lib/http";
 import { FixtureServClient, ServError } from "@/serv/client";
 import { MAX_VISITOR_CHECKS, RateLimited, startPreview, storePreviewCheck, type PreviewCheck } from "@/services/preview";
@@ -182,5 +183,19 @@ describe.skipIf(!DB_UP)("web guards", () => {
     await expect(resendFollowCode({ id, token }, sql)).rejects.toThrow(/already verified/);
     expect((await followStatus({ id, token }, sql)).verified).toBe(true);
     await sql`delete from webhooks where id = ${id}`;
+  });
+
+  it("keeps the page to return to when a sign-in fails, and never an off-site one (C14)", async () => {
+    const form = (next: string) =>
+      new Request("https://k/api/admin/login", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", "x-real-ip": `192.0.2.${100 + Math.floor(Math.random() * 100)}` },
+        body: new URLSearchParams({ key: "definitely-wrong-key", next }).toString(),
+      });
+    const res = await loginRoute(form("/admin/extractions/kx_1"), undefined as never);
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe(`/admin/login?error=1&next=${encodeURIComponent("/admin/extractions/kx_1")}`);
+    const evil = await loginRoute(form("//evil.example"), undefined as never);
+    expect(evil.headers.get("location")).toBe(`/admin/login?error=1&next=${encodeURIComponent("/admin")}`);
   });
 });

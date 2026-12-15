@@ -74,7 +74,7 @@ export function DisputeForm({ commitmentId }: { commitmentId: string }) {
         <button className="btn" disabled={busy || reason.trim().length < 20}>{busy ? "filing…" : "File dispute"}</button>
         <button type="button" className="btn btn-quiet" onClick={() => setOpen(false)}>Cancel</button>
       </div>
-      {msg ? <p className={`text-xs ${msg.ok ? "text-verified" : "text-breached"}`}>{msg.text}</p> : null}
+      {msg ? <p className={`text-xs ${msg.ok ? "text-verified" : "text-breached"}`} role={msg.ok ? "status" : "alert"}>{msg.text}</p> : null}
     </form>
   );
 }
